@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from importlib.resources import files
+import os
 from pathlib import Path
 import shutil
+import urllib.request
+import warnings
 
 import bm3d
 import cv2
@@ -16,6 +20,8 @@ TEMPLATE_WIDTH = 230
 TEMPLATE_HEIGHT = 70
 DEFAULT_THRESHOLD = 0.30
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
+LAMA_MODEL_URL = "https://github.com/Sanster/models/releases/download/add_big_lama/big-lama.pt"
+LAMA_MODEL_SHA256 = "344c77bbcb158f17dd143070d1e789f38a66c04202311ae3a258ef66667a9ea9"
 
 
 @dataclass(frozen=True)
@@ -208,9 +214,171 @@ def _flat_fill(base: np.ndarray) -> np.ndarray:
     alpha = template().alpha
     mask = (alpha > 0.005).astype(np.uint8) * 255
     mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=4)
-    filled = cv2.inpaint(base, mask, 8, cv2.INPAINT_TELEA)
-    smooth = cv2.fastNlMeansDenoisingColored(filled, None, 15, 15, 7, 21).astype(np.float32)
-    return ndimage.gaussian_filter(smooth, (3.0, 3.0, 0))
+    return cv2.inpaint(base, mask, 10, cv2.INPAINT_TELEA).astype(np.float32)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def default_lama_model_path() -> Path:
+    configured = os.environ.get("JM_LAMA_MODEL")
+    if configured:
+        return Path(configured).expanduser()
+    cache_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return cache_home / "jm-watermark-remover" / "big-lama.pt"
+
+
+def ensure_lama_model(model_path: str | Path | None = None) -> Path:
+    path = Path(model_path).expanduser() if model_path is not None else default_lama_model_path()
+    if path.exists():
+        digest = _sha256_file(path)
+        if digest == LAMA_MODEL_SHA256:
+            return path
+        raise RuntimeError(f"LaMa model hash mismatch: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".download")
+    try:
+        urllib.request.urlretrieve(LAMA_MODEL_URL, tmp)
+        if _sha256_file(tmp) != LAMA_MODEL_SHA256:
+            raise RuntimeError("downloaded LaMa model failed SHA-256 verification")
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return path
+
+
+_LAMA_MODEL = None
+_LAMA_MODEL_PATH: Path | None = None
+_LAMA_DEVICE = None
+
+
+def load_lama_model(model_path: str | Path | None = None):
+    global _LAMA_MODEL, _LAMA_MODEL_PATH, _LAMA_DEVICE
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError("LaMa hybrid mode requires torch; install jm-watermark-remover[lama]") from exc
+    requested = Path(model_path).expanduser() if model_path is not None else default_lama_model_path()
+    if _LAMA_MODEL is not None and _LAMA_MODEL_PATH == requested:
+        return _LAMA_MODEL
+    path = ensure_lama_model(requested)
+    torch.set_num_threads(min(os.cpu_count() or 1, 8))
+
+    configured_device = os.environ.get("JM_LAMA_DEVICE", "auto").lower()
+    if configured_device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(configured_device)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        try:
+            model = torch.jit.load(str(path), map_location=device).eval()
+        except RuntimeError:
+            if device.type != "cuda":
+                raise
+            device = torch.device("cpu")
+            model = torch.jit.load(str(path), map_location=device).eval()
+    _LAMA_MODEL = model
+    _LAMA_MODEL_PATH = path
+    _LAMA_DEVICE = device
+    return model
+
+
+def _lama_inpaint_crop(
+    recovered: np.ndarray,
+    *,
+    model_path: str | Path | None = None,
+    alpha_threshold: float = 0.005,
+    dilation: int = 2,
+) -> np.ndarray:
+    """Run LaMa on a fixed bottom-left context crop and return the float crop."""
+    import torch
+
+    h, w = recovered.shape[:2]
+    crop_h = min(256, h)
+    crop_w = min(512, w)
+    y0 = h - crop_h
+    crop = np.rint(recovered[y0:h, :crop_w]).clip(0, 255).astype(np.uint8)
+
+    alpha = template().alpha
+    wm = (alpha > alpha_threshold).astype(np.uint8)
+    if dilation > 0:
+        wm = cv2.dilate(wm, np.ones((3, 3), np.uint8), iterations=dilation)
+
+    pad_h = 256 - crop_h
+    pad_w = 512 - crop_w
+    if pad_h or pad_w:
+        crop = cv2.copyMakeBorder(crop, pad_h, 0, 0, pad_w, cv2.BORDER_REFLECT)
+    mask = np.zeros((256, 512), np.uint8)
+    roi_top_in_crop = pad_h + (h - template().shape[0] - y0)
+    mask[roi_top_in_crop : roi_top_in_crop + template().shape[0], : template().shape[1]] = wm
+
+    model = load_lama_model(model_path)
+    device = _LAMA_DEVICE
+    img = (torch.from_numpy(crop).float().permute(2, 0, 1)[None] / 255.0).to(device)
+    mt = torch.from_numpy(mask[None, None].astype(np.float32)).to(device)
+    with torch.no_grad():
+        out = model(img, mt)[0].permute(1, 2, 0).detach().cpu().numpy() * 255.0
+    if pad_h or pad_w:
+        out = out[pad_h : pad_h + crop_h, :crop_w]
+    return out.astype(np.float32)
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    out = np.empty_like(x, dtype=np.float32)
+    positive = x >= 0
+    out[positive] = 1.0 / (1.0 + np.exp(-x[positive]))
+    ex = np.exp(x[~positive])
+    out[~positive] = ex / (1.0 + ex)
+    return out
+
+
+def _adaptive_lama_weight(recovered_roi: np.ndarray, detail_cut: float = 8.0) -> np.ndarray:
+    """Weight LaMa in stochastic/moderately textured areas, but not flat or detailed art."""
+    gray = recovered_roi.astype(np.float32).mean(axis=2)
+    gx = ndimage.sobel(gray, axis=1) / 8.0
+    gy = ndimage.sobel(gray, axis=0) / 8.0
+    grad = np.sqrt(gx * gx + gy * gy)
+    local_grad = ndimage.uniform_filter(grad, size=9, mode="nearest")
+    spread_grad = ndimage.maximum_filter(local_grad, size=9, mode="nearest")
+    detail = _sigmoid((spread_grad - float(detail_cut)) / 4.0)
+
+    weight = 1.0 - detail
+    return np.clip(ndimage.gaussian_filter(weight, 1.0), 0.0, 1.0).astype(np.float32)
+
+
+def _watermark_support_weight(dilation: int = 8) -> np.ndarray:
+    support = (template().alpha > 0.002).astype(np.uint8)
+    support = cv2.dilate(support, np.ones((3, 3), np.uint8), iterations=dilation)
+    weight = ndimage.gaussian_filter(support.astype(np.float32), 1.5)
+    return np.clip(weight, 0.0, 1.0)
+
+
+def hybrid_lama_roi(
+    recovered: np.ndarray,
+    *,
+    strength: float = 9.0,
+    model_path: str | Path | None = None,
+    detail_cut: float = 8.0,
+) -> np.ndarray:
+    """Blend compression-aware inverse restoration with LaMa inpainting only where safe."""
+    roi = watermark_roi(recovered)
+    inverse = np.rint(roi).clip(0, 255).astype(np.float32)
+    crop = _lama_inpaint_crop(recovered, model_path=model_path)
+    h, _ = recovered.shape[:2]
+    th, tw = template().shape
+    crop_y0 = h - crop.shape[0]
+    roi_y0 = h - th - crop_y0
+    lama = crop[roi_y0 : roi_y0 + th, :tw]
+    weight = _adaptive_lama_weight(roi, detail_cut=detail_cut)[..., None]
+    return np.rint(inverse * (1.0 - weight) + lama * weight).clip(0, 255).astype(np.uint8)
 
 
 def denoise_recovered_roi(recovered: np.ndarray, mode: str = "bm3d", strength: float = 9.0) -> np.ndarray:
@@ -269,9 +437,11 @@ def denoise_recovered_roi(recovered: np.ndarray, mode: str = "bm3d", strength: f
 
 def remove_watermark(
     arr: np.ndarray,
-    denoise: str = "bm3d",
+    denoise: str = "auto",
     strength: float = 9.0,
     jpeg_qtable: np.ndarray | None = None,
+    lama_model: str | Path | None = None,
+    detail_cut: float = 8.0,
 ) -> np.ndarray:
     t = template()
     out = arr.copy()
@@ -280,8 +450,27 @@ def remove_watermark(
     recovered = inverse_alpha(arr)
     if jpeg_qtable is not None:
         recovered = project_jpeg_luma(recovered, jpeg_qtable)
-    cleaned = denoise_recovered_roi(watermark_roi(recovered), mode=denoise, strength=strength)
-    out[h - th : h, 0:tw] = cleaned
+
+    hybrid_modes = {"auto", "hybrid", "lama"}
+    cleaned = None
+    if denoise in hybrid_modes:
+        try:
+            cleaned = hybrid_lama_roi(
+                recovered,
+                strength=strength,
+                model_path=lama_model,
+                detail_cut=detail_cut,
+            )
+        except Exception:
+            if denoise != "auto":
+                raise
+    if cleaned is None:
+        cleaned = denoise_recovered_roi(watermark_roi(recovered), mode="bm3d" if denoise == "auto" else denoise, strength=strength)
+
+    original_roi = watermark_roi(arr).astype(np.float32)
+    support = _watermark_support_weight()[..., None]
+    final_roi = cleaned.astype(np.float32) * support + original_roi * (1.0 - support)
+    out[h - th : h, 0:tw] = np.rint(final_roi).clip(0, 255).astype(np.uint8)
     return out
 
 
@@ -317,12 +506,14 @@ def process_image(
     *,
     threshold: float = DEFAULT_THRESHOLD,
     force: bool = False,
-    denoise: str = "bm3d",
+    denoise: str = "auto",
     strength: float = 9.0,
     copy_unmarked: bool = True,
     image_format: str = "png",
     quality: int = 95,
-    jpeg_project: bool = True,
+    jpeg_project: bool = False,
+    lama_model: str | Path | None = None,
+    detail_cut: float = 8.0,
 ) -> ProcessResult:
     src = Path(input_path)
     dst = Path(output_path)
@@ -345,7 +536,14 @@ def process_image(
                 copied = True
                 out = copy_dst
             return ProcessResult(src, out, detection, changed=False, copied=copied)
-        cleaned = remove_watermark(arr, denoise=denoise, strength=strength, jpeg_qtable=qtable)
+        cleaned = remove_watermark(
+            arr,
+            denoise=denoise,
+            strength=strength,
+            jpeg_qtable=qtable,
+            lama_model=lama_model,
+            detail_cut=detail_cut,
+        )
         save_output(cleaned, dst, image_format=image_format, quality=quality)
         return ProcessResult(src, dst, detection, changed=True)
     except Exception as exc:

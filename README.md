@@ -2,24 +2,27 @@
 
 专门用于检测并去除漫画图片左下角固定 `jmcomic` 半透明水印的 Python 命令行工具。
 
-该工具针对的是已经写入图片像素的栅格水印，不是网页 DOM、CSS 覆盖层或元数据。处理时会先自动判断水印是否存在，再执行反透明叠加、JPEG 压缩痕迹抑制、纹理保护降噪和平坦区域修复。
+该工具针对的是已经写入图片像素的栅格水印，不是网页 DOM、CSS 覆盖层或元数据。当前版本使用“反透明叠加 + 细节保护 + LaMa 深度学习修复”的混合管线：文字、线条、网点和复杂纹理优先保留原始像素信息，平坦区域与平滑随机纹理由 LaMa 重建。
 
 ## 主要特性
 
-- 自动识别左下角固定水印，未检测到水印的图片默认原样复制
+- 自动识别左下角固定水印；未检测到水印的图片默认原样复制
+- 支持原始 WebP、网站转码 JPEG、浏览器另存 PNG、二次压缩 JPEG、BMP、TIFF 输入
 - 支持单张图片和目录批处理
-- 支持 JPEG、PNG、WebP、BMP、TIFF 输入
 - 默认输出无损 PNG，也可以保持原始格式
-- 尽量保留漫画网点、线条和复杂纹理
-- 对白底、黑底、平滑渐变等区域做保守修复，减少压缩残影
+- 优先保留漫画网点、线条、文字和复杂纹理
+- 使用 LaMa 修复平坦区域、渐变、皮肤/3D 噪声等容易被传统算法留下残影的区域
+- 首次运行时自动下载并校验修复模型
 - 可输出 CSV 批处理报告
 
 ## 安装
 
-Python 版本要求：`3.10+`
+Python 版本要求：`3.10+`。
+
+推荐安装完整高质量版本（包含 PyTorch）：
 
 ```bash
-pip install git+https://github.com/Tom6814/jm-watermark-remover.git
+pip install "jm-watermark-remover[lama] @ git+https://github.com/Tom6814/jm-watermark-remover.git"
 ```
 
 本地源码安装：
@@ -27,15 +30,35 @@ pip install git+https://github.com/Tom6814/jm-watermark-remover.git
 ```bash
 git clone https://github.com/Tom6814/jm-watermark-remover.git
 cd jm-watermark-remover
-pip install .
+pip install -e '.[lama]'
 ```
+
+也可以只安装基础版本：
+
+```bash
+pip install git+https://github.com/Tom6814/jm-watermark-remover.git
+```
+
+基础版本会自动退回传统 BM3D 修复管线，质量低于完整版本；因此正式使用建议安装 `[lama]`。
+
+## 修复模型
+
+首次使用 `auto` 或 `hybrid` 模式时，程序会自动下载约 197 MB 的 `big-lama` TorchScript 模型，保存到：
+
+```text
+~/.cache/jm-watermark-remover/big-lama.pt
+```
+
+下载后会执行 SHA-256 校验。也可以用 `--lama-model /path/to/big-lama.pt` 指定已有模型，或用环境变量 `JM_LAMA_MODEL` 指定默认路径。
+
+模型来源：[Sanster/models](https://github.com/Sanster/models/releases/download/add_big_lama/big-lama.pt)。LaMa 原项目使用 Apache License 2.0。
 
 ## 使用方法
 
 处理单张图片：
 
 ```bash
-jm-clean input.jpg output.png
+jm-clean input.webp output.png
 ```
 
 批量处理目录：
@@ -56,10 +79,10 @@ jm-clean input_dir output_dir --format original
 jm-clean input.jpg output.png --force
 ```
 
-增强清理强度：
+显式使用高质量 LaMa 混合模式：
 
 ```bash
-jm-clean input.jpg output.png --strength 12
+jm-clean input.jpg output.png --denoise hybrid
 ```
 
 也可以使用完整命令名：
@@ -74,37 +97,57 @@ jm-watermark-remover input_dir output_dir
 | --- | --- |
 | `--threshold` | 水印检测阈值，默认 `0.30` |
 | `--force` | 即使未检测到水印也强制处理 |
-| `--denoise` | 残影清理模式：`bm3d`、`nlm`、`adaptive`、`median`、`none` |
-| `--strength` | 清理强度，默认 `9.0`，可尝试 `12` 或更高 |
+| `--denoise` | 修复模式：`auto`、`hybrid`、`bm3d`、`nlm`、`adaptive`、`median`、`none`；默认 `auto` |
+| `--lama-model` | 指定 big-lama TorchScript 模型路径 |
+| `--detail-cut` | 细节保护阈值，默认 `8.0`；越低越保守，越高越倾向 LaMa 修复 |
+| `--strength` | 传统 BM3D/NLM 模式的清理强度，默认 `9.0` |
 | `--skip-unmarked` | 不复制无水印图片 |
 | `--format` | 输出格式：`png`、`jpeg`、`webp`、`original` |
 | `--quality` | JPEG/WebP 输出质量，默认 `95` |
 | `--report` | 输出 CSV 检测和处理报告 |
-| `--no-jpeg-project` | 关闭 JPEG 系数格点约束修正 |
+| `--jpeg-project` | 启用实验性的 JPEG 系数格点约束；当前默认关闭 |
+
+## 输入质量建议
+
+优先处理从原始图床直接取得并只做过无损解码的 WebP 图片。可以使用 [JMComic-Crawler-Python](https://github.com/hect0x7/JMComic-Crawler-Python) 下载并还原切片，保存为 PNG 或保持原始 WebP，再交给本工具处理。
+
+本工具同时兼容以下输入链路：
+
+1. 原始 WebP 无损解码后的像素；
+2. 网站转码后的 JPEG；
+3. 浏览器另存或截图得到的 PNG；
+4. 其他软件二次压缩后的 JPEG/WebP。
+
+如果只追求最高质量，请尽量避免在输入本工具之前再次保存为有损 JPEG/WebP。输出建议使用默认 PNG。
 
 ## 算法说明
 
 处理流程大致如下：
 
 1. 在固定的左下角 `230×70` 区域检测水印相关性。
-2. 使用提取出的透明度模板执行反透明叠加：
+2. 使用提取出的逐像素透明度和颜色模板执行反透明叠加：
    `original = (observed - alpha × watermark_color) / (1 - alpha)`。
-3. 对 JPEG 输入执行亮度通道系数格点约束，降低重新反推后不符合压缩结构的噪声。
-4. 使用 BM3D 亮度降噪和局部软阈值抑制压缩振铃，同时尽量保留网点纹理。
-5. 检测真正平坦/低纹理区域，只在这些区域执行保守 inpainting，避免涂抹漫画线条和网点。
+3. 在反推后的区域中估计局部结构强度。
+4. 文字、线条、网点和复杂纹理区域主要保留反透明结果，避免生成式模型篡改原图细节。
+5. 平坦区域、渐变、皮肤噪声、3D 渲染等低风险区域使用 LaMa inpainting 重建。
+6. 只在水印影响范围内做软边界合成，避免在处理区域边缘产生接缝。
 
 ## 已知限制
 
-水印不是后期网页图层，而是已经经过有损 WebP/JPEG 压缩并写入原始像素。因此从信息论上说，无法保证逐 bit 完全还原成“从未加水印”的原始文件。
+水印已经经过有损 WebP/JPEG 压缩并写入原始像素，因此从信息论上说，无法保证逐 bit 完全还原成“从未加水印”的原始文件。当前目标是做到正常阅读和放大检查时视觉上尽量无痕。
 
-当前目标是做到视觉上尽量无痕。白底、黑底、平坦渐变和大多数漫画页面效果较好；极端密集网点区域在大幅放大后仍可能存在非常淡的压缩痕迹，后续版本会继续改进。
+生成式 inpainting 在极少数包含细小文字、复杂标志或独特图案的区域仍可能与原始像素存在差异；遇到这类图片可以尝试降低 `--detail-cut`，例如：
+
+```bash
+jm-clean input.jpg output.png --detail-cut 5
+```
 
 ## 开发与测试
 
 ```bash
 git clone https://github.com/Tom6814/jm-watermark-remover.git
 cd jm-watermark-remover
-python3 -m pip install -e .
+python3 -m pip install -e '.[lama]'
 python3 -m pytest -q tests
 ```
 

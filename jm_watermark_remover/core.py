@@ -816,29 +816,18 @@ def hybrid_lama_roi(
 
                 # Beneficial watermark removal makes the SCUNet/DRUNet difference
                 # concentrated in the alpha shape.  The plain agreement gate above
-                # unfortunately distrusts exactly those pixels, so when the global
-                # shape correlation and the outside-watermark context both say the
-                # change is benign, boost trust back up in non-periodic regions.
+                # unfortunately distrusts exactly those pixels.  When the global
+                # shape correlation is clearly positive, interpret that difference
+                # as cleanup rather than damage and restore trust in non-periodic
+                # regions.  Negative or near-zero correlation occurs in halftone,
+                # saturated lettering, and other cases where SCUNet is destructive.
                 try:
                     alpha_low = ndimage.gaussian_filter(template().alpha, 10.0)
                     av = (alpha_low - alpha_low.mean()).ravel()
                     dv = (low_difference - low_difference.mean()).ravel()
                     corr = float((av * dv).sum() / max(float(np.sqrt((av * av).sum() * (dv * dv).sum())), 1e-9))
-
-                    th, tw = template().shape
-                    if corrected_full.shape[0] >= 112 and corrected_full.shape[1] >= 256:
-                        dru_context = corrected_full[-112:, :256].astype(np.float32)
-                        scu_context = scu_full[-112:, :256].astype(np.float32)
-                        support = np.zeros((112, 256), bool)
-                        support[-th:, :tw] = template().alpha > 0.005
-                        support = ndimage.binary_dilation(support, structure=np.ones((3, 3)), iterations=5)
-                        outside_difference = float(np.mean(np.abs(scu_context - dru_context), axis=2)[~support].mean())
-                    else:
-                        outside_difference = 10.0
-
-                    shape_conf = float(np.clip((corr - 0.25) / 0.35, 0.0, 1.0))
-                    context_conf = float(np.clip((3.0 - outside_difference) / 1.5, 0.0, 1.0))
-                    boost = shape_conf * context_conf * (~strong_periodic).astype(np.float32)
+                    shape_conf = float(np.clip((corr - 0.2) / 0.2, 0.0, 1.0))
+                    boost = shape_conf * (~strong_periodic).astype(np.float32)
                     trust = np.maximum(trust, boost.astype(np.float32))
                 except Exception:
                     pass

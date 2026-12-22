@@ -114,18 +114,33 @@ def detect_watermark(arr: np.ndarray, threshold: float = DEFAULT_THRESHOLD) -> D
     return Detection(score, beta, score >= threshold)
 
 
-def inverse_alpha(arr: np.ndarray) -> np.ndarray:
-    """Undo observed = original*(1-a)+watermark*a in the fixed ROI."""
+def inverse_alpha(arr: np.ndarray, passes: int = 1) -> np.ndarray:
+    """Undo one or more repeated alpha compositing passes in the fixed ROI."""
     t = template()
     out = arr.astype(np.float32).copy()
     roi = watermark_roi(out).astype(np.float32)
-    alpha = t.alpha[..., None]
+    passes = max(1, int(passes))
+    alpha2d = 1.0 - np.power(1.0 - t.alpha, passes)
+    alpha = alpha2d[..., None]
     color = t.color
     recovered = (roi - alpha * color) / np.maximum(1.0 - alpha, 1e-5)
     h, w = arr.shape[:2]
     th, tw = t.shape
     out[h - th : h, 0:tw] = np.clip(recovered, 0, 255)
     return out
+
+
+def inverse_alpha_adaptive(arr: np.ndarray, repeat_threshold: float = 0.4) -> tuple[np.ndarray, int]:
+    """Invert extra watermark applications when the first inverse still correlates strongly."""
+    recovered = inverse_alpha(arr, passes=1)
+    passes = 1
+    while passes < 3:
+        score = detect_watermark(np.rint(recovered).clip(0, 255).astype(np.uint8)).score
+        if score < repeat_threshold:
+            break
+        passes += 1
+        recovered = inverse_alpha(arr, passes=passes)
+    return recovered, passes
 
 
 def project_jpeg_luma(arr: np.ndarray, qtable: np.ndarray) -> np.ndarray:
@@ -593,7 +608,7 @@ def remove_watermark(
     out = arr.copy()
     h, w = arr.shape[:2]
     th, tw = t.shape
-    recovered = inverse_alpha(arr)
+    recovered, _ = inverse_alpha_adaptive(arr)
     if jpeg_qtable is not None:
         recovered = project_jpeg_luma(recovered, jpeg_qtable)
 

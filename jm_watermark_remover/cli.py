@@ -28,22 +28,22 @@ def output_name(rel: str, image_format: str) -> str:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="jm-watermark-remover",
-        description="Remove the fixed bottom-left jmcomic watermark from comic images.",
+        description="去除漫画图片左下角固定的 jmcomic 半透明水印。",
     )
-    p.add_argument("input", type=Path, help="input image or directory")
-    p.add_argument("output", type=Path, help="output file or directory")
-    p.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="watermark detection threshold (default: %(default)s)")
-    p.add_argument("--force", action="store_true", help="process even when watermark detection is negative")
-    p.add_argument("--denoise", choices=["auto", "hybrid", "lama", "bm3d", "nlm", "adaptive", "median", "none"], default="auto", help="residue cleanup mode (default: %(default)s)")
-    p.add_argument("--strength", type=float, default=9.0, help="denoise strength, 1-30 (default: %(default)s)")
-    p.add_argument("--lama-model", type=Path, help="path to big-lama TorchScript model; downloaded automatically when omitted")
-    p.add_argument("--energy-cut", type=float, default=7.0, help="spectral energy threshold for preserving artwork detail in hybrid mode (default: %(default)s)")
-    p.add_argument("--correction", choices=["auto", "drunet", "small", "none"], default="auto", help="compression-residue correction model (default: %(default)s)")
-    p.add_argument("--skip-unmarked", action="store_true", help="do not copy images where no watermark is detected")
-    p.add_argument("--format", choices=["png", "jpeg", "jpg", "webp", "original"], default="png", help="output format; png is lossless (default: %(default)s)")
-    p.add_argument("--quality", type=int, default=95, help="JPEG/WebP quality when applicable (default: %(default)s)")
-    p.add_argument("--jpeg-project", action="store_true", help="enable experimental JPEG coefficient lattice correction")
-    p.add_argument("--report", type=Path, help="write CSV detection/processing report")
+    p.add_argument("input", type=Path, help="输入图片或目录")
+    p.add_argument("output", type=Path, help="输出文件或目录")
+    p.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="水印检测阈值（默认：%(default)s）")
+    p.add_argument("--force", action="store_true", help="即使未检测到水印也强制处理")
+    p.add_argument("--denoise", choices=["auto", "hybrid", "lama", "bm3d", "nlm", "adaptive", "median", "none"], default="auto", help="残影清理模式（默认：%(default)s）")
+    p.add_argument("--strength", type=float, default=9.0, help="传统降噪强度，1-30（默认：%(default)s）")
+    p.add_argument("--lama-model", type=Path, help="big-lama TorchScript 模型路径；缺省时自动下载")
+    p.add_argument("--energy-cut", type=float, default=7.0, help="混合模式中保留画面细节的频谱能量阈值（默认：%(default)s）")
+    p.add_argument("--correction", choices=["auto", "drunet", "small", "none"], default="auto", help="压缩残影校正模型（默认：%(default)s）")
+    p.add_argument("--skip-unmarked", action="store_true", help="不复制未检测到水印的图片")
+    p.add_argument("--format", choices=["png", "jpeg", "jpg", "webp", "original"], default="png", help="输出格式；PNG 无损（默认：%(default)s）")
+    p.add_argument("--quality", type=int, default=95, help="JPEG/WebP 输出质量（默认：%(default)s）")
+    p.add_argument("--jpeg-project", action="store_true", help="启用实验性的 JPEG 系数格点约束")
+    p.add_argument("--report", type=Path, help="写出 CSV 检测与处理报告")
     p.add_argument("--quiet", action="store_true")
     return p
 
@@ -53,12 +53,12 @@ def main(argv: list[str] | None = None) -> int:
     inp = args.input
     out = args.output
     if not inp.exists():
-        print(f"error: input does not exist: {inp}", file=sys.stderr)
+        print(f"错误：输入不存在：{inp}", file=sys.stderr)
         return 2
 
     jobs = list(image_files(inp))
     if not jobs:
-        print("error: no supported images found", file=sys.stderr)
+        print("错误：没有找到支持的图片", file=sys.stderr)
         return 2
 
     input_is_file = inp.is_file()
@@ -117,7 +117,8 @@ def main(argv: list[str] | None = None) -> int:
             detail = f"score={result.detection.score:.3f}"
             if result.error:
                 detail += f" error={result.error}"
-            print(f"{status:16s} {detail:18s} {src}")
+            status_name = {"cleaned": "已去水印", "copied-unmarked": "无水印复制", "skipped-unmarked": "无水印跳过", "error": "错误"}.get(status, status)
+            print(f"{status_name:10s} {detail:18s} {src}")
 
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -126,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
             writer.writeheader()
             writer.writerows(rows)
 
-    print(f"done: {changed} cleaned, {copied} copied unmarked, {skipped} skipped, {errors} errors")
+    print(f"完成：{changed} 张已去水印，{copied} 张无水印已复制，{skipped} 张跳过，{errors} 个错误")
     return 1 if errors else 0
 
 

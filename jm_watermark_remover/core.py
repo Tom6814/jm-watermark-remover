@@ -458,6 +458,49 @@ def coherent_ridge_detail(
     return valid.astype(np.float32)
 
 
+def large_scale_structure(
+    roi: np.ndarray,
+    *,
+    sigma: float = 4.0,
+    low_threshold: float = 5.0,
+    high_threshold: float = 15.0,
+    min_length: int = 12,
+    dilation: int = 2,
+) -> np.ndarray:
+    """Detect blurred continuous-tone object contours in the watermark ROI.
+
+    A relatively large scale is intentional: stochastic skin grain and watermark
+    compression residue mostly disappear after the blur, while soft silhouettes,
+    fabric boundaries and large line art remain.  Keeping those structures out of
+    LaMa's mask prevents the inpainter from replacing faithful inverse-alpha
+    content with invented smooth color.
+    """
+    x = np.rint(roi).clip(0, 255).astype(np.uint8)
+    if sigma:
+        x = cv2.GaussianBlur(x, (0, 0), float(sigma))
+    edges = np.zeros(x.shape[:2], np.uint8)
+    for channel in range(3):
+        edges = np.maximum(
+            edges,
+            cv2.Canny(x[:, :, channel], float(low_threshold), float(high_threshold)),
+        )
+    edges = edges > 0
+    edges = ndimage.binary_closing(edges, structure=np.ones((3, 3)), iterations=1)
+
+    labels, count = ndimage.label(edges, structure=np.ones((3, 3)))
+    valid = np.zeros_like(edges)
+    for index in range(1, count + 1):
+        ys, xs = np.where(labels == index)
+        if len(xs) < 5:
+            continue
+        length = max(int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1))
+        if length >= min_length:
+            valid |= labels == index
+    if dilation:
+        valid = ndimage.binary_dilation(valid, structure=np.ones((3, 3)), iterations=dilation)
+    return valid
+
+
 def adaptive_lama_weight(
     recovered_roi: np.ndarray,
     *,
@@ -624,20 +667,33 @@ def hybrid_lama_roi(
     del strength  # Kept in the public signature for backward compatibility.
     roi = watermark_roi(recovered)
     inverse = np.rint(roi).clip(0, 255).astype(np.float32)
-    weight2d, peaks, _, spectral_detail, ridge_detail = adaptive_lama_weight(
+    weight2d, peaks, energy, spectral_detail, ridge_detail = adaptive_lama_weight(
         roi,
         energy_cut=energy_cut,
         return_details=True,
     )
 
-    # Thin continuous-tone lines are the class where inverse alpha restoration
-    # suffers most from amplified compression noise.  Correct only those pixels;
-    # periodic halftones/text keep the exact inverse because the CNN can slightly
-    # alter their microtexture, while smooth areas are handled by LaMa below.
+    # Inverse alpha preserves meaningful large-scale shapes far better than
+    # generative inpainting, but it also amplifies compression noise.  Use the
+    # correction network as the reference image for large-scale contour
+    # detection, then protect those contours and correct non-periodic detail.
+    # Very energetic periodic halftone is the one class left on the exact
+    # inverse because the CNN can subtly alter its microtexture.
     inverse_source = inverse
+    large_detail = np.zeros_like(spectral_detail)
     try:
         corrected = watermark_roi(correct_inverse_compression(recovered))
-        cnn_detail = (ridge_detail & ~spectral_detail).astype(np.float32)
+        large_detail = large_scale_structure(corrected)
+        detail = spectral_detail | ridge_detail | large_detail
+        weight2d = 1.0 - detail.astype(np.float32)
+        weight2d = np.clip(ndimage.gaussian_filter(weight2d, 0.25), 0.0, 1.0).astype(np.float32)
+
+        strong_periodic = spectral_detail & (energy > 18.0)
+        # Even nominally smooth regions benefit from CNN preconditioning:
+        # otherwise narrow LaMa holes can copy amplified compression grains back
+        # into the inpainted result.  Only confirmed energetic periodic texture
+        # (dense halftone) keeps the mathematically exact inverse.
+        cnn_detail = (~strong_periodic).astype(np.float32)
         cnn_weight = ndimage.gaussian_filter(cnn_detail, 0.5)[..., None]
         cnn_inverse = np.rint(corrected).clip(0, 255).astype(np.float32)
         inverse_source = inverse * (1.0 - cnn_weight) + cnn_inverse * cnn_weight

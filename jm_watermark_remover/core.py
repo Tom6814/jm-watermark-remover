@@ -784,7 +784,8 @@ def hybrid_lama_roi(
     large_detail = np.zeros_like(spectral_detail)
     scunet_trust = np.zeros_like(weight2d)
     try:
-        corrected = watermark_roi(correct_inverse_compression(recovered, method=correction))
+        corrected_full = correct_inverse_compression(recovered, method=correction)
+        corrected = watermark_roi(corrected_full)
         large_detail = large_scale_structure(corrected)
         detail = spectral_detail | ridge_detail | large_detail
         weight2d = 1.0 - detail.astype(np.float32)
@@ -802,7 +803,8 @@ def hybrid_lama_roi(
 
         if correction == "auto":
             try:
-                scu_corrected = watermark_roi(_correct_inverse_compression_scunet(recovered))
+                scu_full = _correct_inverse_compression_scunet(recovered)
+                scu_corrected = watermark_roi(scu_full)
                 scu_inverse = np.rint(scu_corrected).clip(0, 255).astype(np.float32)
                 # Trust SCUNet only where its very-low-frequency structure agrees
                 # with DRUNet. The long blur keeps benign noise removal from
@@ -811,6 +813,35 @@ def hybrid_lama_roi(
                 difference = np.mean(np.abs(scu_inverse - cnn_inverse), axis=2)
                 low_difference = ndimage.gaussian_filter(difference, 10.0)
                 trust = np.clip((5.0 - low_difference) / 2.0, 0.0, 1.0).astype(np.float32)
+
+                # Beneficial watermark removal makes the SCUNet/DRUNet difference
+                # concentrated in the alpha shape.  The plain agreement gate above
+                # unfortunately distrusts exactly those pixels, so when the global
+                # shape correlation and the outside-watermark context both say the
+                # change is benign, boost trust back up in non-periodic regions.
+                try:
+                    alpha_low = ndimage.gaussian_filter(template().alpha, 10.0)
+                    av = (alpha_low - alpha_low.mean()).ravel()
+                    dv = (low_difference - low_difference.mean()).ravel()
+                    corr = float((av * dv).sum() / max(float(np.sqrt((av * av).sum() * (dv * dv).sum())), 1e-9))
+
+                    th, tw = template().shape
+                    if corrected_full.shape[0] >= 112 and corrected_full.shape[1] >= 256:
+                        dru_context = corrected_full[-112:, :256].astype(np.float32)
+                        scu_context = scu_full[-112:, :256].astype(np.float32)
+                        support = np.zeros((112, 256), bool)
+                        support[-th:, :tw] = template().alpha > 0.005
+                        support = ndimage.binary_dilation(support, structure=np.ones((3, 3)), iterations=5)
+                        outside_difference = float(np.mean(np.abs(scu_context - dru_context), axis=2)[~support].mean())
+                    else:
+                        outside_difference = 10.0
+
+                    shape_conf = float(np.clip((corr - 0.25) / 0.35, 0.0, 1.0))
+                    context_conf = float(np.clip((3.0 - outside_difference) / 1.5, 0.0, 1.0))
+                    boost = shape_conf * context_conf * (~strong_periodic).astype(np.float32)
+                    trust = np.maximum(trust, boost.astype(np.float32))
+                except Exception:
+                    pass
                 trust = np.clip(ndimage.gaussian_filter(trust, 0.7), 0.0, 1.0)
                 inverse_source = inverse_source * (1.0 - trust[..., None]) + scu_inverse * trust[..., None]
                 scunet_trust = trust

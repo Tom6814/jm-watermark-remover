@@ -244,6 +244,9 @@ def default_lama_model_path() -> Path:
     configured = os.environ.get("JM_LAMA_MODEL")
     if configured:
         return Path(configured).expanduser()
+    cache_override = os.environ.get("JM_WATERMARK_REMOVER_CACHE")
+    if cache_override:
+        return Path(cache_override).expanduser() / "big-lama.pt"
     cache_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     return cache_home / "jm-watermark-remover" / "big-lama.pt"
 
@@ -608,8 +611,8 @@ def load_correction_model():
     return model
 
 
-def correct_inverse_compression(recovered: np.ndarray) -> np.ndarray:
-    """Correct compression residue in the inverse-composited bottom-left crop.
+def _correct_inverse_compression_small(recovered: np.ndarray) -> np.ndarray:
+    """Correct compression residue with the small packaged residual network.
 
     The network is trained only on the watermark support.  Its zero-initialized
     output layer and explicit gate keep untouched context pixel-identical.
@@ -649,6 +652,57 @@ def correct_inverse_compression(recovered: np.ndarray) -> np.ndarray:
     return out
 
 
+def _correct_inverse_compression_drunet(recovered: np.ndarray) -> np.ndarray:
+    """Correct compression residue with the pretrained DRUNet deblocking model.
+
+    DRUNet's fourth input is a noise-level map.  The watermark inverse has
+    little extra noise away from the glyphs and much stronger residue where
+    alpha is high, so a spatially varying map works better than one global
+    quality factor.
+    """
+    import torch
+
+    from . import drunet
+
+    h, w = recovered.shape[:2]
+    if h < 112 or w < 256:
+        return recovered.astype(np.float32)
+
+    model = drunet.load_model()
+    device = drunet.device()
+    torch.set_num_threads(min(os.cpu_count() or 1, 8))
+    t = template()
+    th, tw = t.shape
+    crop = np.rint(recovered[-112:, :256]).clip(0, 255).astype(np.uint8)
+    x = torch.from_numpy(crop).float().permute(2, 0, 1)[None] / 255.0
+
+    alpha_scale = t.alpha / max(float(t.alpha.max()), 1e-6)
+    level = np.full((112, 256), 0.10, dtype=np.float32)
+    level[-th:, :tw] += 0.22 * alpha_scale
+    noise_map = torch.from_numpy(level)[None, None].float()
+
+    x = x.to(device)
+    noise_map = noise_map.to(device)
+    with torch.no_grad():
+        pred = torch.clamp(model(torch.cat([x, noise_map], 1)), 0, 1)[0]
+    corrected = pred.permute(1, 2, 0).detach().cpu().numpy() * 255.0
+    out = recovered.astype(np.float32).copy()
+    out[-112:, :256] = corrected
+    return out
+
+
+def correct_inverse_compression(recovered: np.ndarray, method: str = "auto") -> np.ndarray:
+    """Correct compression residue in the inverse-composited bottom-left crop."""
+    if method == "none":
+        return recovered.astype(np.float32)
+    if method == "small":
+        return _correct_inverse_compression_small(recovered)
+    try:
+        return _correct_inverse_compression_drunet(recovered)
+    except Exception:
+        return _correct_inverse_compression_small(recovered)
+
+
 def _watermark_support_weight(dilation: int = 8) -> np.ndarray:
     support = (template().alpha > 0.002).astype(np.uint8)
     support = cv2.dilate(support, np.ones((3, 3), np.uint8), iterations=dilation)
@@ -662,6 +716,7 @@ def hybrid_lama_roi(
     strength: float = 9.0,
     model_path: str | Path | None = None,
     energy_cut: float = 7.0,
+    correction: str = "auto",
 ) -> np.ndarray:
     """Blend inverse restoration with content-aware LaMa inpainting."""
     del strength  # Kept in the public signature for backward compatibility.
@@ -682,7 +737,7 @@ def hybrid_lama_roi(
     inverse_source = inverse
     large_detail = np.zeros_like(spectral_detail)
     try:
-        corrected = watermark_roi(correct_inverse_compression(recovered))
+        corrected = watermark_roi(correct_inverse_compression(recovered, method=correction))
         large_detail = large_scale_structure(corrected)
         detail = spectral_detail | ridge_detail | large_detail
         weight2d = 1.0 - detail.astype(np.float32)
@@ -774,6 +829,7 @@ def remove_watermark(
     jpeg_qtable: np.ndarray | None = None,
     lama_model: str | Path | None = None,
     energy_cut: float = 7.0,
+    correction: str = "auto",
 ) -> np.ndarray:
     t = template()
     out = arr.copy()
@@ -792,6 +848,7 @@ def remove_watermark(
                 strength=strength,
                 model_path=lama_model,
                 energy_cut=energy_cut,
+                correction=correction,
             )
         except Exception:
             if denoise != "auto":
@@ -846,6 +903,7 @@ def process_image(
     jpeg_project: bool = False,
     lama_model: str | Path | None = None,
     energy_cut: float = 7.0,
+    correction: str = "auto",
 ) -> ProcessResult:
     src = Path(input_path)
     dst = Path(output_path)
@@ -875,6 +933,7 @@ def process_image(
             jpeg_qtable=qtable,
             lama_model=lama_model,
             energy_cut=energy_cut,
+            correction=correction,
         )
         save_output(cleaned, dst, image_format=image_format, quality=quality)
         return ProcessResult(src, dst, detection, changed=True)

@@ -795,8 +795,12 @@ def hybrid_lama_roi(
         # Even nominally smooth regions benefit from CNN preconditioning:
         # otherwise narrow LaMa holes can copy amplified compression grains back
         # into the inpainted result.  Only confirmed energetic periodic texture
-        # (dense halftone) keeps the mathematically exact inverse.
-        cnn_detail = (~strong_periodic).astype(np.float32)
+        # Dense periodic halftone keeps half of the mathematically exact
+        # inverse: measured against exact compressed targets, an even blend
+        # reduces watermark-amplified noise while preserving the lattice better
+        # than either extreme.  Other structured regions remain protected by the
+        # later detail weights.
+        cnn_detail = 1.0 - 0.5 * strong_periodic.astype(np.float32)
         cnn_weight = ndimage.gaussian_filter(cnn_detail, 0.5)[..., None]
         cnn_inverse = np.rint(corrected).clip(0, 255).astype(np.float32)
         inverse_source = inverse * (1.0 - cnn_weight) + cnn_inverse * cnn_weight

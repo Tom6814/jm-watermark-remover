@@ -34,10 +34,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("output", type=Path, help="output file or directory")
     p.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="watermark detection threshold (default: %(default)s)")
     p.add_argument("--force", action="store_true", help="process even when watermark detection is negative")
-    p.add_argument("--denoise", choices=["auto", "hybrid", "bm3d", "nlm", "adaptive", "median", "none"], default="auto", help="residue cleanup mode (default: %(default)s)")
+    p.add_argument("--denoise", choices=["auto", "hybrid", "lama", "bm3d", "nlm", "adaptive", "median", "none"], default="auto", help="residue cleanup mode (default: %(default)s)")
     p.add_argument("--strength", type=float, default=9.0, help="denoise strength, 1-30 (default: %(default)s)")
     p.add_argument("--lama-model", type=Path, help="path to big-lama TorchScript model; downloaded automatically when omitted")
-    p.add_argument("--detail-cut", type=float, default=8.0, help="detail preservation threshold for hybrid mode (default: %(default)s)")
+    p.add_argument("--energy-cut", type=float, default=30.0, help="spectral energy threshold for preserving artwork detail in hybrid mode (default: %(default)s)")
     p.add_argument("--skip-unmarked", action="store_true", help="do not copy images where no watermark is detected")
     p.add_argument("--format", choices=["png", "jpeg", "jpg", "webp", "original"], default="png", help="output format; png is lossless (default: %(default)s)")
     p.add_argument("--quality", type=int, default=95, help="JPEG/WebP quality when applicable (default: %(default)s)")
@@ -88,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
             quality=args.quality,
             jpeg_project=args.jpeg_project,
             lama_model=args.lama_model,
-            detail_cut=args.detail_cut,
+            energy_cut=args.energy_cut,
         )
         if result.error:
             errors += 1

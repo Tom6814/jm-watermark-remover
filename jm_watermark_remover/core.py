@@ -297,6 +297,7 @@ def _lama_inpaint_crop(
     model_path: str | Path | None = None,
     alpha_threshold: float = 0.005,
     dilation: int = 2,
+    mask_roi: np.ndarray | None = None,
 ) -> np.ndarray:
     """Run LaMa on a fixed bottom-left context crop and return the float crop."""
     import torch
@@ -307,10 +308,15 @@ def _lama_inpaint_crop(
     y0 = h - crop_h
     crop = np.rint(recovered[y0:h, :crop_w]).clip(0, 255).astype(np.uint8)
 
-    alpha = template().alpha
-    wm = (alpha > alpha_threshold).astype(np.uint8)
-    if dilation > 0:
-        wm = cv2.dilate(wm, np.ones((3, 3), np.uint8), iterations=dilation)
+    if mask_roi is None:
+        alpha = template().alpha
+        wm = (alpha > alpha_threshold).astype(np.uint8)
+        if dilation > 0:
+            wm = cv2.dilate(wm, np.ones((3, 3), np.uint8), iterations=dilation)
+    else:
+        wm = np.asarray(mask_roi, dtype=np.uint8)
+        if wm.shape != template().shape:
+            raise ValueError(f"mask_roi shape must be {template().shape}, got {wm.shape}")
 
     pad_h = 256 - crop_h
     pad_w = 512 - crop_w
@@ -340,18 +346,102 @@ def _sigmoid(x: np.ndarray) -> np.ndarray:
     return out
 
 
-def _adaptive_lama_weight(recovered_roi: np.ndarray, detail_cut: float = 8.0) -> np.ndarray:
-    """Weight LaMa in stochastic/moderately textured areas, but not flat or detailed art."""
-    gray = recovered_roi.astype(np.float32).mean(axis=2)
-    gx = ndimage.sobel(gray, axis=1) / 8.0
-    gy = ndimage.sobel(gray, axis=0) / 8.0
-    grad = np.sqrt(gx * gx + gy * gy)
-    local_grad = ndimage.uniform_filter(grad, size=9, mode="nearest")
-    spread_grad = ndimage.maximum_filter(local_grad, size=9, mode="nearest")
-    detail = _sigmoid((spread_grad - float(detail_cut)) / 4.0)
+def spectral_maps(gray: np.ndarray, patch: int = 32, stride: int = 4) -> tuple[np.ndarray, np.ndarray]:
+    """Estimate local spectral peakedness and detrended texture energy.
 
-    weight = 1.0 - detail
-    return np.clip(ndimage.gaussian_filter(weight, 1.0), 0.0, 1.0).astype(np.float32)
+    Periodic halftones, lines and lettering produce narrow spectral peaks and high
+    energy. Skin grain, bokeh and other stochastic texture are comparatively
+    diffuse, which makes them safe for generative inpainting.
+    """
+    gray = gray.astype(np.float32)
+    ph, pw = gray.shape
+    pad = patch // 2
+    padded = np.pad(gray, pad, mode="edge")
+    ys = list(range(0, ph, stride))
+    xs = list(range(0, pw, stride))
+    window_1d = np.hanning(patch).astype(np.float32)
+    window = np.outer(window_1d, window_1d)
+    yy, xx = np.indices((patch, patch))
+    cy = cx = (patch - 1) / 2
+    radius = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+    band = (radius >= 3) & (radius <= 14)
+    design = np.c_[xx.ravel(), yy.ravel(), np.ones(patch * patch)]
+    design_pinv = np.linalg.pinv(design)
+    peaks_small = np.zeros((len(ys), len(xs)), np.float32)
+    energy_small = np.zeros_like(peaks_small)
+
+    for iy, y in enumerate(ys):
+        patches = []
+        for x in xs:
+            patch_pixels = padded[y : y + patch, x : x + patch]
+            coef = design_pinv @ patch_pixels.ravel()
+            patch_pixels = patch_pixels - (coef[0] * xx + coef[1] * yy + coef[2])
+            patches.append(patch_pixels.astype(np.float32))
+        patches = np.stack(patches)
+        patches -= patches.mean(axis=(1, 2), keepdims=True)
+        energy_small[iy] = np.sqrt(np.mean(patches * patches, axis=(1, 2)))
+        spectrum = np.fft.fftshift(np.fft.fft2(patches * window), axes=(1, 2))
+        power = np.abs(spectrum) ** 2
+        values = power[:, band]
+        peaks_small[iy] = values.max(axis=1) / np.maximum(values.mean(axis=1), 1e-9)
+
+    peaks = cv2.resize(peaks_small, (pw, ph), interpolation=cv2.INTER_LINEAR)
+    energy = cv2.resize(energy_small, (pw, ph), interpolation=cv2.INTER_LINEAR)
+    return peaks.astype(np.float32), energy.astype(np.float32)
+
+
+def adaptive_lama_weight(
+    recovered_roi: np.ndarray,
+    *,
+    energy_cut: float = 30.0,
+    alpha_energy_boost: float = 20.0,
+    peak_cut: float = 12.0,
+    blur: float = 0.35,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return LaMa weight plus spectral peak/energy maps.
+
+    Real artwork detail is protected when it is both spectrally coherent and
+    energetic. The energy threshold rises under opaque watermark pixels because
+    compression residue is strongest there, while thin lines in low-alpha gaps
+    remain protected.
+    """
+    gray = recovered_roi.astype(np.float32).mean(axis=2)
+    peaks, energy = spectral_maps(gray, patch=32, stride=4)
+    alpha = template().alpha
+    alpha_scale = alpha / max(float(alpha.max()), 1e-6)
+    effective_energy_cut = float(energy_cut) + float(alpha_energy_boost) * alpha_scale
+    detail = (peaks > float(peak_cut)) & (energy > effective_energy_cut)
+    weight = 1.0 - detail.astype(np.float32)
+    if blur:
+        weight = ndimage.gaussian_filter(weight, float(blur))
+    return np.clip(weight, 0.0, 1.0).astype(np.float32), peaks, energy
+
+
+def random_aware_lama_mask(
+    weight: np.ndarray,
+    peaks: np.ndarray,
+    *,
+    alpha_threshold: float = 0.005,
+    narrow_dilation: int = 2,
+    wide_dilation: int = 16,
+    random_peak_cut: float = 11.0,
+) -> np.ndarray:
+    """Build a content-aware LaMa mask for the watermark ROI.
+
+    Structured detail gets only a narrow hole so LaMa cannot overwrite it.
+    Non-random smooth areas use a wider hole to cover compression halos. Fully
+    structureless random texture uses the complete watermark rectangle, avoiding
+    watermark-shaped context leakage without hallucinating coherent objects.
+    """
+    alpha = template().alpha
+    base = (alpha > alpha_threshold).astype(np.uint8)
+    narrow = cv2.dilate(base, np.ones((3, 3), np.uint8), iterations=narrow_dilation)
+    wide = cv2.dilate(base, np.ones((3, 3), np.uint8), iterations=wide_dilation)
+    smooth = weight > 0.5
+    random = smooth & (peaks < random_peak_cut)
+    mask = np.where(smooth, wide, narrow).astype(np.uint8)
+    mask[random] = 1
+    return mask
 
 
 def _watermark_support_weight(dilation: int = 8) -> np.ndarray:
@@ -366,18 +456,21 @@ def hybrid_lama_roi(
     *,
     strength: float = 9.0,
     model_path: str | Path | None = None,
-    detail_cut: float = 8.0,
+    energy_cut: float = 30.0,
 ) -> np.ndarray:
-    """Blend compression-aware inverse restoration with LaMa inpainting only where safe."""
+    """Blend inverse restoration with content-aware LaMa inpainting."""
+    del strength  # Kept in the public signature for backward compatibility.
     roi = watermark_roi(recovered)
     inverse = np.rint(roi).clip(0, 255).astype(np.float32)
-    crop = _lama_inpaint_crop(recovered, model_path=model_path)
+    weight2d, peaks, _ = adaptive_lama_weight(roi, energy_cut=energy_cut)
+    mask = random_aware_lama_mask(weight2d, peaks)
+    crop = _lama_inpaint_crop(recovered, model_path=model_path, mask_roi=mask)
     h, _ = recovered.shape[:2]
     th, tw = template().shape
     crop_y0 = h - crop.shape[0]
     roi_y0 = h - th - crop_y0
     lama = crop[roi_y0 : roi_y0 + th, :tw]
-    weight = _adaptive_lama_weight(roi, detail_cut=detail_cut)[..., None]
+    weight = weight2d[..., None]
     return np.rint(inverse * (1.0 - weight) + lama * weight).clip(0, 255).astype(np.uint8)
 
 
@@ -441,7 +534,7 @@ def remove_watermark(
     strength: float = 9.0,
     jpeg_qtable: np.ndarray | None = None,
     lama_model: str | Path | None = None,
-    detail_cut: float = 8.0,
+    energy_cut: float = 30.0,
 ) -> np.ndarray:
     t = template()
     out = arr.copy()
@@ -459,7 +552,7 @@ def remove_watermark(
                 recovered,
                 strength=strength,
                 model_path=lama_model,
-                detail_cut=detail_cut,
+                energy_cut=energy_cut,
             )
         except Exception:
             if denoise != "auto":
@@ -513,7 +606,7 @@ def process_image(
     quality: int = 95,
     jpeg_project: bool = False,
     lama_model: str | Path | None = None,
-    detail_cut: float = 8.0,
+    energy_cut: float = 30.0,
 ) -> ProcessResult:
     src = Path(input_path)
     dst = Path(output_path)
@@ -542,7 +635,7 @@ def process_image(
             strength=strength,
             jpeg_qtable=qtable,
             lama_model=lama_model,
-            detail_cut=detail_cut,
+            energy_cut=energy_cut,
         )
         save_output(cleaned, dst, image_format=image_format, quality=quality)
         return ProcessResult(src, dst, detection, changed=True)

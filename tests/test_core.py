@@ -1,6 +1,6 @@
 import numpy as np
 
-from jm_watermark_remover.core import detect_watermark, remove_watermark, template
+from jm_watermark_remover.core import adaptive_lama_weight, detect_watermark, random_aware_lama_mask, remove_watermark, spectral_maps, template
 
 
 def synthetic(background_value=32, shape=(320, 480)):
@@ -41,3 +41,27 @@ def test_inverse_is_near_exact_without_compression():
 def test_no_watermark_scores_low_on_noiseless_flat_image():
     arr = np.full((200, 300, 3), 180, dtype=np.uint8)
     assert detect_watermark(arr).score == 0
+
+
+def test_spectral_feature_shapes_and_ranges():
+    gray = np.random.default_rng(1).normal(128, 8, (70, 230)).astype(np.float32)
+    peaks, energy = spectral_maps(gray)
+    assert peaks.shape == (70, 230)
+    assert energy.shape == (70, 230)
+    assert np.isfinite(peaks).all()
+    assert np.isfinite(energy).all()
+    assert energy.min() >= 0
+
+
+def test_periodic_detail_gets_more_inverse_protection_than_random_noise():
+    yy, xx = np.indices((70, 230))
+    random = np.random.default_rng(2).normal(128, 10, (70, 230)).astype(np.float32)
+    periodic = (128 + 55 * np.sin(xx * 1.7 + yy * 0.4)).astype(np.float32)
+    rw, rp, re = adaptive_lama_weight(np.repeat(random[..., None], 3, axis=2))
+    pw, pp, pe = adaptive_lama_weight(np.repeat(periodic[..., None], 3, axis=2))
+    assert rw.mean() > pw.mean()
+    assert pe.mean() > re.mean()
+
+    mask = random_aware_lama_mask(rw, rp)
+    assert mask.shape == template().shape
+    assert set(np.unique(mask)).issubset({0, 1})

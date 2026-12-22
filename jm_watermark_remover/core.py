@@ -251,6 +251,17 @@ def default_lama_model_path() -> Path:
     return cache_home / "jm-watermark-remover" / "big-lama.pt"
 
 
+def torch_worker_threads() -> int:
+    """Torch CPU thread count, overridable for batch/parallel workers."""
+    raw = os.environ.get("JM_TORCH_THREADS", "")
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return min(os.cpu_count() or 1, 8)
+
+
 def ensure_lama_model(model_path: str | Path | None = None) -> Path:
     path = Path(model_path).expanduser() if model_path is not None else default_lama_model_path()
     if path.exists():
@@ -286,7 +297,7 @@ def load_lama_model(model_path: str | Path | None = None):
     if _LAMA_MODEL is not None and _LAMA_MODEL_PATH == requested:
         return _LAMA_MODEL
     path = ensure_lama_model(requested)
-    torch.set_num_threads(min(os.cpu_count() or 1, 8))
+    torch.set_num_threads(torch_worker_threads())
 
     configured_device = os.environ.get("JM_LAMA_DEVICE", "auto").lower()
     if configured_device == "auto":
@@ -705,7 +716,7 @@ def _correct_inverse_compression_small(recovered: np.ndarray) -> np.ndarray:
         return recovered.astype(np.float32)
 
     model = load_correction_model()
-    torch.set_num_threads(min(os.cpu_count() or 1, 8))
+    torch.set_num_threads(torch_worker_threads())
     t = template()
     th, tw = t.shape
     crop, crop_h, crop_w, pad_top = _correction_crop(recovered)
@@ -749,7 +760,7 @@ def _correct_inverse_compression_drunet(recovered: np.ndarray) -> np.ndarray:
 
     model = drunet.load_model()
     device = drunet.device()
-    torch.set_num_threads(min(os.cpu_count() or 1, 8))
+    torch.set_num_threads(torch_worker_threads())
     t = template()
     th, tw = t.shape
     crop, crop_h, crop_w, pad_top = _correction_crop(recovered)
@@ -785,7 +796,7 @@ def _correct_inverse_compression_scunet(recovered: np.ndarray) -> np.ndarray:
 
     model = scunet.load_model()
     device = scunet.device()
-    torch.set_num_threads(min(os.cpu_count() or 1, 8))
+    torch.set_num_threads(torch_worker_threads())
     crop, crop_h, crop_w, pad_top = _correction_crop(recovered)
     x = torch.from_numpy(crop).float().permute(2, 0, 1)[None] / 255.0
     x = x.to(device)

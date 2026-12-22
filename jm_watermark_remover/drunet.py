@@ -129,7 +129,7 @@ def load_model(model_path: str | Path | None = None):
     if _MODEL is not None and _MODEL_PATH == requested:
         return _MODEL
     path = ensure_model(requested)
-    torch.set_num_threads(min(os.cpu_count() or 1, 8))
+    torch.set_num_threads(int(os.environ.get("JM_TORCH_THREADS", str(min(os.cpu_count() or 1, 8)))))
 
     configured_device = os.environ.get("JM_LAMA_DEVICE", "auto").lower()
     if configured_device == "auto":

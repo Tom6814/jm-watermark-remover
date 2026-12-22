@@ -99,7 +99,7 @@ jm-watermark-remover input_dir output_dir
 | `--force` | 即使未检测到水印也强制处理 |
 | `--denoise` | 修复模式：`auto`、`hybrid`、`bm3d`、`nlm`、`adaptive`、`median`、`none`；默认 `auto` |
 | `--lama-model` | 指定 big-lama TorchScript 模型路径 |
-| `--energy-cut` | 频谱能量保护阈值，默认 `30.0`；越低越保守，越高越倾向 LaMa 修复 |
+| `--energy-cut` | 频谱能量保护阈值，默认 `7.0`；越低越保守，越高越倾向 LaMa 修复 |
 | `--strength` | 传统 BM3D/NLM 模式的清理强度，默认 `9.0` |
 | `--skip-unmarked` | 不复制无水印图片 |
 | `--format` | 输出格式：`png`、`jpeg`、`webp`、`original` |
@@ -127,8 +127,8 @@ jm-watermark-remover input_dir output_dir
 1. 在固定的左下角 `230×70` 区域检测水印相关性。
 2. 使用提取出的逐像素透明度和颜色模板执行反透明叠加：
    `original = (observed - alpha × watermark_color) / (1 - alpha)`。
-3. 对反推区域计算局部频谱峰值和去趋势纹理能量。
-4. 同时具备高相干性与高能量的文字、线条、网点和复杂纹理主要保留反透明结果，避免生成式模型篡改原图细节。
+3. 对反推区域计算局部频谱峰值和结构频带能量，并用多尺度 Hessian 响应识别低对比度细线。
+4. 同时具备高相干性与高频能量的文字、网点和复杂纹理，以及细长的线条/脊线结构，主要保留反透明结果，避免生成式模型篡改原图细节。
 5. 水印不透明度越高的位置，细节保护阈值越高，因为那里的压缩残影也最强。
 6. 非随机平滑区域使用加宽遮罩，让 LaMa 覆盖水印边缘的压缩光晕。
 7. 皮肤噪声、胶片颗粒等缺少周期结构的随机纹理使用完整水印矩形遮罩重建，避免修复模型把水印轮廓当作上下文复制。
@@ -141,7 +141,7 @@ jm-watermark-remover input_dir output_dir
 生成式 inpainting 在极少数包含细小文字、复杂标志或独特图案的区域仍可能与原始像素存在差异；遇到这类图片可以尝试降低 `--energy-cut`，例如：
 
 ```bash
-jm-clean input.jpg output.png --energy-cut 24
+jm-clean input.jpg output.png --energy-cut 5
 ```
 
 ## 开发与测试

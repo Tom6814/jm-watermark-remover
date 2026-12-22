@@ -364,7 +364,7 @@ def spectral_maps(gray: np.ndarray, patch: int = 32, stride: int = 4) -> tuple[n
     yy, xx = np.indices((patch, patch))
     cy = cx = (patch - 1) / 2
     radius = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
-    band = (radius >= 3) & (radius <= 14)
+    band = (radius >= 5) & (radius <= 14)
     design = np.c_[xx.ravel(), yy.ravel(), np.ones(patch * patch)]
     design_pinv = np.linalg.pinv(design)
     peaks_small = np.zeros((len(ys), len(xs)), np.float32)
@@ -379,38 +379,91 @@ def spectral_maps(gray: np.ndarray, patch: int = 32, stride: int = 4) -> tuple[n
             patches.append(patch_pixels.astype(np.float32))
         patches = np.stack(patches)
         patches -= patches.mean(axis=(1, 2), keepdims=True)
-        energy_small[iy] = np.sqrt(np.mean(patches * patches, axis=(1, 2)))
         spectrum = np.fft.fftshift(np.fft.fft2(patches * window), axes=(1, 2))
         power = np.abs(spectrum) ** 2
         values = power[:, band]
         peaks_small[iy] = values.max(axis=1) / np.maximum(values.mean(axis=1), 1e-9)
+        # Parseval-normalized energy inside the structural frequency band.  A
+        # broad shading gradient can have high total spatial variance while
+        # still being safe for inpainting; only band-limited energy indicates
+        # halftones, lettering, noise-like texture or fine line work.
+        energy_small[iy] = np.sqrt(values.sum(axis=1) / float(patch**4))
 
     peaks = cv2.resize(peaks_small, (pw, ph), interpolation=cv2.INTER_LINEAR)
     energy = cv2.resize(energy_small, (pw, ph), interpolation=cv2.INTER_LINEAR)
     return peaks.astype(np.float32), energy.astype(np.float32)
 
 
+def vesselness(gray: np.ndarray, sigmas: tuple[float, ...] = (1.0, 1.5, 2.0, 3.0), beta: float = 0.7, c: float = 12.0) -> np.ndarray:
+    """Multi-scale Hessian ridge response for thin coherent lines."""
+    gray = gray.astype(np.float32)
+    out = np.zeros_like(gray, dtype=np.float32)
+    for sigma in sigmas:
+        hxx = ndimage.gaussian_filter(gray, sigma, order=(0, 2), mode="nearest") * sigma * sigma
+        hxy = ndimage.gaussian_filter(gray, sigma, order=(1, 1), mode="nearest") * sigma * sigma
+        hyy = ndimage.gaussian_filter(gray, sigma, order=(2, 0), mode="nearest") * sigma * sigma
+        trace = hxx + hyy
+        diff = np.sqrt((hxx - hyy) ** 2 + 4 * hxy * hxy)
+        l1 = (trace - diff) / 2
+        l2 = (trace + diff) / 2
+        smaller = np.minimum(np.abs(l1), np.abs(l2))
+        larger = np.maximum(np.abs(l1), np.abs(l2))
+        ratio = smaller / np.maximum(larger, 1e-6)
+        magnitude = np.sqrt(smaller * smaller + larger * larger)
+        response = np.exp(-(ratio * ratio) / (2 * beta * beta)) * (1 - np.exp(-(magnitude * magnitude) / (2 * c * c)))
+        out = np.maximum(out, response.astype(np.float32))
+    return out
+
+
+def coherent_ridge_detail(
+    gray: np.ndarray,
+    *,
+    threshold: float = 0.2,
+    min_length: int = 18,
+    dilation: int = 1,
+) -> np.ndarray:
+    """Keep only elongated vessel components, rejecting isolated compression speckles."""
+    response = vesselness(gray)
+    ridges = response > threshold
+    ridges = ndimage.binary_closing(ridges, structure=np.ones((3, 3)), iterations=1)
+    labels, count = ndimage.label(ridges, structure=np.ones((3, 3)))
+    valid = np.zeros_like(ridges)
+    for index in range(1, count + 1):
+        ys, xs = np.where(labels == index)
+        size = len(xs)
+        if size < 8:
+            continue
+        length = max(int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1))
+        if length >= min_length:
+            valid |= labels == index
+    if dilation:
+        valid = ndimage.binary_dilation(valid, structure=np.ones((3, 3)), iterations=dilation)
+    return valid.astype(np.float32)
+
+
 def adaptive_lama_weight(
     recovered_roi: np.ndarray,
     *,
-    energy_cut: float = 30.0,
-    alpha_energy_boost: float = 20.0,
+    energy_cut: float = 7.0,
+    alpha_energy_boost: float = 3.0,
     peak_cut: float = 12.0,
-    blur: float = 0.35,
+    blur: float = 0.25,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return LaMa weight plus spectral peak/energy maps.
 
-    Real artwork detail is protected when it is both spectrally coherent and
-    energetic. The energy threshold rises under opaque watermark pixels because
-    compression residue is strongest there, while thin lines in low-alpha gaps
-    remain protected.
+    High-frequency periodic/structured detail is protected when it is both
+    spectrally coherent and energetic.  Thin low-contrast line work often has
+    little Fourier energy, so elongated Hessian ridges are protected as a
+    second, complementary detail class.
     """
     gray = recovered_roi.astype(np.float32).mean(axis=2)
     peaks, energy = spectral_maps(gray, patch=32, stride=4)
     alpha = template().alpha
     alpha_scale = alpha / max(float(alpha.max()), 1e-6)
     effective_energy_cut = float(energy_cut) + float(alpha_energy_boost) * alpha_scale
-    detail = (peaks > float(peak_cut)) & (energy > effective_energy_cut)
+    spectral_detail = (peaks > float(peak_cut)) & (energy > effective_energy_cut)
+    ridge_detail = coherent_ridge_detail(gray) > 0.5
+    detail = spectral_detail | ridge_detail
     weight = 1.0 - detail.astype(np.float32)
     if blur:
         weight = ndimage.gaussian_filter(weight, float(blur))
@@ -456,7 +509,7 @@ def hybrid_lama_roi(
     *,
     strength: float = 9.0,
     model_path: str | Path | None = None,
-    energy_cut: float = 30.0,
+    energy_cut: float = 7.0,
 ) -> np.ndarray:
     """Blend inverse restoration with content-aware LaMa inpainting."""
     del strength  # Kept in the public signature for backward compatibility.
@@ -534,7 +587,7 @@ def remove_watermark(
     strength: float = 9.0,
     jpeg_qtable: np.ndarray | None = None,
     lama_model: str | Path | None = None,
-    energy_cut: float = 30.0,
+    energy_cut: float = 7.0,
 ) -> np.ndarray:
     t = template()
     out = arr.copy()
@@ -606,7 +659,7 @@ def process_image(
     quality: int = 95,
     jpeg_project: bool = False,
     lama_model: str | Path | None = None,
-    energy_cut: float = 30.0,
+    energy_cut: float = 7.0,
 ) -> ProcessResult:
     src = Path(input_path)
     dst = Path(output_path)

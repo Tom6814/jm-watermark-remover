@@ -37,7 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--denoise", choices=["auto", "hybrid", "lama", "bm3d", "nlm", "adaptive", "median", "none"], default="auto", help="residue cleanup mode (default: %(default)s)")
     p.add_argument("--strength", type=float, default=9.0, help="denoise strength, 1-30 (default: %(default)s)")
     p.add_argument("--lama-model", type=Path, help="path to big-lama TorchScript model; downloaded automatically when omitted")
-    p.add_argument("--energy-cut", type=float, default=30.0, help="spectral energy threshold for preserving artwork detail in hybrid mode (default: %(default)s)")
+    p.add_argument("--energy-cut", type=float, default=7.0, help="spectral energy threshold for preserving artwork detail in hybrid mode (default: %(default)s)")
     p.add_argument("--skip-unmarked", action="store_true", help="do not copy images where no watermark is detected")
     p.add_argument("--format", choices=["png", "jpeg", "jpg", "webp", "original"], default="png", help="output format; png is lossless (default: %(default)s)")
     p.add_argument("--quality", type=int, default=95, help="JPEG/WebP quality when applicable (default: %(default)s)")

@@ -782,6 +782,7 @@ def hybrid_lama_roi(
     # inverse because the CNN can subtly alter its microtexture.
     inverse_source = inverse
     large_detail = np.zeros_like(spectral_detail)
+    scunet_trust = np.zeros_like(weight2d)
     try:
         corrected = watermark_roi(correct_inverse_compression(recovered, method=correction))
         large_detail = large_scale_structure(corrected)
@@ -803,15 +804,16 @@ def hybrid_lama_roi(
             try:
                 scu_corrected = watermark_roi(_correct_inverse_compression_scunet(recovered))
                 scu_inverse = np.rint(scu_corrected).clip(0, 255).astype(np.float32)
-                # Trust SCUNet only where its low-frequency structure agrees
-                # with DRUNet. This keeps the strong continuous-tone cleanup
-                # while rejecting color shifts and destruction of fine comic detail.
+                # Trust SCUNet only where its very-low-frequency structure agrees
+                # with DRUNet. The long blur keeps benign noise removal from
+                # looking like structural damage, while color shifts and the
+                # destruction of halftone or comic detail still reject it.
                 difference = np.mean(np.abs(scu_inverse - cnn_inverse), axis=2)
-                low_difference = ndimage.gaussian_filter(difference, 2.0)
+                low_difference = ndimage.gaussian_filter(difference, 10.0)
                 trust = np.clip((5.0 - low_difference) / 2.0, 0.0, 1.0).astype(np.float32)
-                trust *= (~spectral_detail).astype(np.float32)
                 trust = np.clip(ndimage.gaussian_filter(trust, 0.7), 0.0, 1.0)
                 inverse_source = inverse_source * (1.0 - trust[..., None]) + scu_inverse * trust[..., None]
+                scunet_trust = trust
             except Exception:
                 pass
     except Exception:
@@ -826,7 +828,14 @@ def hybrid_lama_roi(
     crop_y0 = h - crop.shape[0]
     roi_y0 = h - th - crop_y0
     lama = crop[roi_y0 : roi_y0 + th, :tw]
-    weight = weight2d[..., None]
+    # Where SCUNet is structurally trustworthy it is a better final source
+    # than generative inpainting: LaMa often synthesizes faint granular texture
+    # in soft continuous-tone regions, while SCUNet preserves the true contour
+    # without the watermark-shaped compression residue.  Random natural grain
+    # produces a large low-frequency SCUNet/DRUNet difference and therefore
+    # keeps trust near zero, so those areas continue to use LaMa.
+    final_weight2d = weight2d * (1.0 - scunet_trust)
+    weight = final_weight2d[..., None]
     return np.rint(inverse_source * (1.0 - weight) + lama * weight).clip(0, 255).astype(np.uint8)
 
 

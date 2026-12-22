@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jm-watermark-remover"
-version = "0.5.0"
+version = "0.6.0"
 description = "Detect and remove the fixed bottom-left jmcomic watermark from comic images"
 requires-python = ">=3.10"
 dependencies = [
@@ -28,4 +28,4 @@ jm-clean = "jm_watermark_remover.cli:main"
 include = ["jm_watermark_remover*"]
 
 [tool.setuptools.package-data]
-jm_watermark_remover = ["data/*.npz"]
+jm_watermark_remover = ["data/*.npz", "data/*.pt"]

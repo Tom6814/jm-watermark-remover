@@ -318,7 +318,11 @@ def _lama_inpaint_crop(
     import torch
 
     h, w = recovered.shape[:2]
-    crop_h = min(256, h)
+    # LaMa's fixed input is 256 px tall, while the watermark always touches the
+    # bottom edge.  Reserve part of that height for reflected context below the
+    # edge so the model does not have to hallucinate the lowest rows in isolation.
+    bottom_context = 64
+    crop_h = min(256 - bottom_context, h)
     crop_w = min(512, w)
     y0 = h - crop_h
     crop = np.rint(recovered[y0:h, :crop_w]).clip(0, 255).astype(np.uint8)
@@ -333,12 +337,12 @@ def _lama_inpaint_crop(
         if wm.shape != template().shape:
             raise ValueError(f"mask_roi shape must be {template().shape}, got {wm.shape}")
 
-    pad_h = 256 - crop_h
+    pad_bottom = 256 - crop_h
     pad_w = 512 - crop_w
-    if pad_h or pad_w:
-        crop = cv2.copyMakeBorder(crop, pad_h, 0, 0, pad_w, cv2.BORDER_REFLECT)
+    if pad_bottom or pad_w:
+        crop = cv2.copyMakeBorder(crop, 0, pad_bottom, 0, pad_w, cv2.BORDER_REFLECT)
     mask = np.zeros((256, 512), np.uint8)
-    roi_top_in_crop = pad_h + (h - template().shape[0] - y0)
+    roi_top_in_crop = h - template().shape[0] - y0
     mask[roi_top_in_crop : roi_top_in_crop + template().shape[0], : template().shape[1]] = wm
 
     model = load_lama_model(model_path)
@@ -347,9 +351,7 @@ def _lama_inpaint_crop(
     mt = torch.from_numpy(mask[None, None].astype(np.float32)).to(device)
     with torch.no_grad():
         out = model(img, mt)[0].permute(1, 2, 0).detach().cpu().numpy() * 255.0
-    if pad_h or pad_w:
-        out = out[pad_h : pad_h + crop_h, :crop_w]
-    return out.astype(np.float32)
+    return out[:crop_h, :crop_w].astype(np.float32)
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -463,7 +465,8 @@ def adaptive_lama_weight(
     alpha_energy_boost: float = 3.0,
     peak_cut: float = 12.0,
     blur: float = 0.25,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return_details: bool = False,
+) -> tuple[np.ndarray, ...]:
     """Return LaMa weight plus spectral peak/energy maps.
 
     High-frequency periodic/structured detail is protected when it is both
@@ -482,7 +485,10 @@ def adaptive_lama_weight(
     weight = 1.0 - detail.astype(np.float32)
     if blur:
         weight = ndimage.gaussian_filter(weight, float(blur))
-    return np.clip(weight, 0.0, 1.0).astype(np.float32), peaks, energy
+    weight = np.clip(weight, 0.0, 1.0).astype(np.float32)
+    if return_details:
+        return weight, peaks, energy, spectral_detail, ridge_detail
+    return weight, peaks, energy
 
 
 def random_aware_lama_mask(
@@ -512,6 +518,94 @@ def random_aware_lama_mask(
     return mask
 
 
+_CORRECTION_MODEL = None
+
+
+def load_correction_model():
+    """Load the small packaged residual-correction network."""
+    global _CORRECTION_MODEL
+    if _CORRECTION_MODEL is not None:
+        return _CORRECTION_MODEL
+
+    import torch
+    from torch import nn
+
+    class ResBlock(nn.Module):
+        def __init__(self, channels):
+            super().__init__()
+            self.c1 = nn.Conv2d(channels, channels, 3, padding=1)
+            self.c2 = nn.Conv2d(channels, channels, 3, padding=1)
+
+        def forward(self, x):
+            return x + self.c2(torch.nn.functional.silu(self.c1(x))) * 0.2
+
+    class CorrectionNet(nn.Module):
+        def __init__(self, channels=32, blocks=6):
+            super().__init__()
+            self.inp = nn.Conv2d(6, channels, 3, padding=1)
+            self.blocks = nn.ModuleList([ResBlock(channels) for _ in range(blocks)])
+            self.out = nn.Conv2d(channels, 3, 3, padding=1)
+
+        def forward(self, x):
+            z = self.inp(x)
+            for block in self.blocks:
+                z = block(z)
+            return self.out(z)
+
+    path = files("jm_watermark_remover.data").joinpath("corrnet.pt")
+    with path.open("rb") as f:
+        checkpoint = torch.load(f, map_location="cpu", weights_only=True)
+    config = checkpoint.get("config", {})
+    model = CorrectionNet(config.get("channels", 32), config.get("blocks", 6))
+    model.load_state_dict(checkpoint["model"])
+    model.eval()
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+    _CORRECTION_MODEL = model
+    return model
+
+
+def correct_inverse_compression(recovered: np.ndarray) -> np.ndarray:
+    """Correct compression residue in the inverse-composited bottom-left crop.
+
+    The network is trained only on the watermark support.  Its zero-initialized
+    output layer and explicit gate keep untouched context pixel-identical.
+    """
+    import torch
+
+    h, w = recovered.shape[:2]
+    if h < 112 or w < 256:
+        return recovered.astype(np.float32)
+
+    model = load_correction_model()
+    torch.set_num_threads(min(os.cpu_count() or 1, 8))
+    t = template()
+    th, tw = t.shape
+    crop = np.rint(recovered[-112:, :256]).clip(0, 255).astype(np.uint8)
+    x = torch.from_numpy(crop).float().permute(2, 0, 1)[None] / 255.0
+
+    feat = np.zeros((3, 112, 256), np.float32)
+    feat[0, -th:, :tw] = t.alpha
+    ys = np.linspace(-1, 1, 112, dtype=np.float32)
+    xs = np.linspace(-1, 1, 256, dtype=np.float32)
+    feat[1] = ys[:, None]
+    feat[2] = xs[None, :]
+    feat_torch = torch.from_numpy(feat)[None]
+
+    support = (t.alpha > 0.002).astype(np.uint8)
+    support = cv2.dilate(support, np.ones((3, 3), np.uint8), iterations=3).astype(np.float32)
+    gate = np.zeros((1, 112, 256), np.float32)
+    gate[0, -th:, :tw] = support
+    gate_torch = torch.from_numpy(gate)[None]
+
+    with torch.no_grad():
+        pred = torch.clamp(x + model(torch.cat([x, feat_torch], 1)) * gate_torch, 0, 1)[0]
+    corrected = pred.permute(1, 2, 0).numpy() * 255.0
+    out = recovered.astype(np.float32).copy()
+    out[-112:, :256] = corrected
+    return out
+
+
 def _watermark_support_weight(dilation: int = 8) -> np.ndarray:
     support = (template().alpha > 0.002).astype(np.uint8)
     support = cv2.dilate(support, np.ones((3, 3), np.uint8), iterations=dilation)
@@ -530,16 +624,37 @@ def hybrid_lama_roi(
     del strength  # Kept in the public signature for backward compatibility.
     roi = watermark_roi(recovered)
     inverse = np.rint(roi).clip(0, 255).astype(np.float32)
-    weight2d, peaks, _ = adaptive_lama_weight(roi, energy_cut=energy_cut)
-    mask = random_aware_lama_mask(weight2d, peaks)
-    crop = _lama_inpaint_crop(recovered, model_path=model_path, mask_roi=mask)
-    h, _ = recovered.shape[:2]
+    weight2d, peaks, _, spectral_detail, ridge_detail = adaptive_lama_weight(
+        roi,
+        energy_cut=energy_cut,
+        return_details=True,
+    )
+
+    # Thin continuous-tone lines are the class where inverse alpha restoration
+    # suffers most from amplified compression noise.  Correct only those pixels;
+    # periodic halftones/text keep the exact inverse because the CNN can slightly
+    # alter their microtexture, while smooth areas are handled by LaMa below.
+    inverse_source = inverse
+    try:
+        corrected = watermark_roi(correct_inverse_compression(recovered))
+        cnn_detail = (ridge_detail & ~spectral_detail).astype(np.float32)
+        cnn_weight = ndimage.gaussian_filter(cnn_detail, 0.5)[..., None]
+        cnn_inverse = np.rint(corrected).clip(0, 255).astype(np.float32)
+        inverse_source = inverse * (1.0 - cnn_weight) + cnn_inverse * cnn_weight
+    except Exception:
+        inverse_source = inverse
+
+    preconditioned = recovered.astype(np.float32).copy()
     th, tw = template().shape
+    preconditioned[-th:, :tw] = inverse_source
+    mask = random_aware_lama_mask(weight2d, peaks)
+    crop = _lama_inpaint_crop(preconditioned, model_path=model_path, mask_roi=mask)
+    h, _ = recovered.shape[:2]
     crop_y0 = h - crop.shape[0]
     roi_y0 = h - th - crop_y0
     lama = crop[roi_y0 : roi_y0 + th, :tw]
     weight = weight2d[..., None]
-    return np.rint(inverse * (1.0 - weight) + lama * weight).clip(0, 255).astype(np.uint8)
+    return np.rint(inverse_source * (1.0 - weight) + lama * weight).clip(0, 255).astype(np.uint8)
 
 
 def denoise_recovered_roi(recovered: np.ndarray, mode: str = "bm3d", strength: float = 9.0) -> np.ndarray:

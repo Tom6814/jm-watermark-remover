@@ -1,6 +1,6 @@
 import numpy as np
 
-from jm_watermark_remover.core import adaptive_lama_weight, detect_watermark, inverse_alpha_adaptive, random_aware_lama_mask, remove_watermark, spectral_maps, template
+from jm_watermark_remover.core import _correction_crop, _paste_correction_crop, adaptive_lama_weight, detect_watermark, inverse_alpha_adaptive, random_aware_lama_mask, remove_watermark, spectral_maps, template
 
 
 def synthetic(background_value=32, shape=(320, 480), passes=1):
@@ -78,3 +78,15 @@ def test_periodic_detail_gets_more_inverse_protection_than_random_noise():
     mask = random_aware_lama_mask(rw, rp)
     assert mask.shape == template().shape
     assert set(np.unique(mask)).issubset({0, 1})
+
+
+def test_correction_crop_reflects_short_and_narrow_images():
+    arr = np.arange(95 * 240 * 3, dtype=np.uint8).reshape(95, 240, 3)
+    crop, crop_h, crop_w, pad_top = _correction_crop(arr)
+    assert crop.shape == (112, 256, 3)
+    assert (crop_h, crop_w) == (95, 240)
+    assert pad_top == 17
+    np.testing.assert_array_equal(crop[pad_top:, :crop_w], arr)
+    restored = _paste_correction_crop(arr.astype(np.float32), crop.astype(np.float32), crop_h, crop_w, pad_top)
+    assert restored.shape == arr.shape
+    np.testing.assert_allclose(restored, arr.astype(np.float32))

@@ -611,6 +611,27 @@ def load_correction_model():
     return model
 
 
+def _correction_crop(recovered: np.ndarray, height: int = 112, width: int = 256):
+    """Return a fixed-size bottom-left crop plus padding/alignment metadata."""
+    h, w = recovered.shape[:2]
+    crop_h = min(int(height), h)
+    crop_w = min(int(width), w)
+    crop = np.rint(recovered[h - crop_h : h, :crop_w]).clip(0, 255).astype(np.uint8)
+    pad_top = int(height) - crop_h
+    pad_right = int(width) - crop_w
+    if pad_top or pad_right:
+        crop = cv2.copyMakeBorder(crop, pad_top, 0, 0, pad_right, cv2.BORDER_REFLECT)
+    return crop, crop_h, crop_w, pad_top
+
+
+def _paste_correction_crop(recovered: np.ndarray, corrected: np.ndarray, crop_h: int, crop_w: int, pad_top: int) -> np.ndarray:
+    out = recovered.astype(np.float32).copy()
+    valid = corrected[pad_top : pad_top + crop_h, :crop_w]
+    h, _ = recovered.shape[:2]
+    out[h - crop_h : h, :crop_w] = valid
+    return out
+
+
 def _correct_inverse_compression_small(recovered: np.ndarray) -> np.ndarray:
     """Correct compression residue with the small packaged residual network.
 
@@ -620,14 +641,14 @@ def _correct_inverse_compression_small(recovered: np.ndarray) -> np.ndarray:
     import torch
 
     h, w = recovered.shape[:2]
-    if h < 112 or w < 256:
+    if h < template().shape[0] or w < template().shape[1]:
         return recovered.astype(np.float32)
 
     model = load_correction_model()
     torch.set_num_threads(min(os.cpu_count() or 1, 8))
     t = template()
     th, tw = t.shape
-    crop = np.rint(recovered[-112:, :256]).clip(0, 255).astype(np.uint8)
+    crop, crop_h, crop_w, pad_top = _correction_crop(recovered)
     x = torch.from_numpy(crop).float().permute(2, 0, 1)[None] / 255.0
 
     feat = np.zeros((3, 112, 256), np.float32)
@@ -647,9 +668,7 @@ def _correct_inverse_compression_small(recovered: np.ndarray) -> np.ndarray:
     with torch.no_grad():
         pred = torch.clamp(x + model(torch.cat([x, feat_torch], 1)) * gate_torch, 0, 1)[0]
     corrected = pred.permute(1, 2, 0).numpy() * 255.0
-    out = recovered.astype(np.float32).copy()
-    out[-112:, :256] = corrected
-    return out
+    return _paste_correction_crop(recovered, corrected, crop_h, crop_w, pad_top)
 
 
 def _correct_inverse_compression_drunet(recovered: np.ndarray) -> np.ndarray:
@@ -665,7 +684,7 @@ def _correct_inverse_compression_drunet(recovered: np.ndarray) -> np.ndarray:
     from . import drunet
 
     h, w = recovered.shape[:2]
-    if h < 112 or w < 256:
+    if h < template().shape[0] or w < template().shape[1]:
         return recovered.astype(np.float32)
 
     model = drunet.load_model()
@@ -673,7 +692,7 @@ def _correct_inverse_compression_drunet(recovered: np.ndarray) -> np.ndarray:
     torch.set_num_threads(min(os.cpu_count() or 1, 8))
     t = template()
     th, tw = t.shape
-    crop = np.rint(recovered[-112:, :256]).clip(0, 255).astype(np.uint8)
+    crop, crop_h, crop_w, pad_top = _correction_crop(recovered)
     x = torch.from_numpy(crop).float().permute(2, 0, 1)[None] / 255.0
 
     alpha_scale = t.alpha / max(float(t.alpha.max()), 1e-6)
@@ -686,9 +705,34 @@ def _correct_inverse_compression_drunet(recovered: np.ndarray) -> np.ndarray:
     with torch.no_grad():
         pred = torch.clamp(model(torch.cat([x, noise_map], 1)), 0, 1)[0]
     corrected = pred.permute(1, 2, 0).detach().cpu().numpy() * 255.0
-    out = recovered.astype(np.float32).copy()
-    out[-112:, :256] = corrected
-    return out
+    return _paste_correction_crop(recovered, corrected, crop_h, crop_w, pad_top)
+
+
+def _correct_inverse_compression_scunet(recovered: np.ndarray) -> np.ndarray:
+    """Denoise the inverse crop with the pretrained SCUNet real-image model.
+
+    SCUNet is used only as a selectively fused source inside the hybrid
+    pipeline: it is excellent on soft continuous-tone regions but too
+    aggressive for halftone or saturated comic detail to be a global correction.
+    """
+    import torch
+
+    from . import scunet
+
+    h, w = recovered.shape[:2]
+    if h < template().shape[0] or w < template().shape[1]:
+        return recovered.astype(np.float32)
+
+    model = scunet.load_model()
+    device = scunet.device()
+    torch.set_num_threads(min(os.cpu_count() or 1, 8))
+    crop, crop_h, crop_w, pad_top = _correction_crop(recovered)
+    x = torch.from_numpy(crop).float().permute(2, 0, 1)[None] / 255.0
+    x = x.to(device)
+    with torch.no_grad():
+        pred = torch.clamp(model(x), 0, 1)[0]
+    corrected = pred.permute(1, 2, 0).detach().cpu().numpy() * 255.0
+    return _paste_correction_crop(recovered, corrected, crop_h, crop_w, pad_top)
 
 
 def correct_inverse_compression(recovered: np.ndarray, method: str = "auto") -> np.ndarray:
@@ -697,6 +741,8 @@ def correct_inverse_compression(recovered: np.ndarray, method: str = "auto") -> 
         return recovered.astype(np.float32)
     if method == "small":
         return _correct_inverse_compression_small(recovered)
+    if method == "scunet":
+        return _correct_inverse_compression_scunet(recovered)
     try:
         return _correct_inverse_compression_drunet(recovered)
     except Exception:
@@ -752,6 +798,22 @@ def hybrid_lama_roi(
         cnn_weight = ndimage.gaussian_filter(cnn_detail, 0.5)[..., None]
         cnn_inverse = np.rint(corrected).clip(0, 255).astype(np.float32)
         inverse_source = inverse * (1.0 - cnn_weight) + cnn_inverse * cnn_weight
+
+        if correction == "auto":
+            try:
+                scu_corrected = watermark_roi(_correct_inverse_compression_scunet(recovered))
+                scu_inverse = np.rint(scu_corrected).clip(0, 255).astype(np.float32)
+                # Trust SCUNet only where its low-frequency structure agrees
+                # with DRUNet. This keeps the strong continuous-tone cleanup
+                # while rejecting color shifts and destruction of fine comic detail.
+                difference = np.mean(np.abs(scu_inverse - cnn_inverse), axis=2)
+                low_difference = ndimage.gaussian_filter(difference, 2.0)
+                trust = np.clip((5.0 - low_difference) / 2.0, 0.0, 1.0).astype(np.float32)
+                trust *= (~spectral_detail).astype(np.float32)
+                trust = np.clip(ndimage.gaussian_filter(trust, 0.7), 0.0, 1.0)
+                inverse_source = inverse_source * (1.0 - trust[..., None]) + scu_inverse * trust[..., None]
+            except Exception:
+                pass
     except Exception:
         inverse_source = inverse
 

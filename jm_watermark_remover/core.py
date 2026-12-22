@@ -629,6 +629,15 @@ def random_aware_lama_mask(
     narrow = cv2.dilate(base, np.ones((3, 3), np.uint8), iterations=narrow_dilation)
     wide = cv2.dilate(base, np.ones((3, 3), np.uint8), iterations=wide_dilation)
     smooth = weight > 0.5
+    if os.environ.get("JM_SAFE_LAMA_MASK", "1") != "0":
+        # A wide smooth-region hole may otherwise spill across nearby text or
+        # line art: the hole is placed in black/flat pixels, but its dilated
+        # footprint still covers the protected object and LaMa hallucinates
+        # fragments there.  Keep only narrow holes in the neighborhood of
+        # coherent detail; flat regions distant from detail still use wide holes.
+        detail = weight < 0.5
+        near_detail = cv2.dilate(detail.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=wide_dilation) > 0
+        smooth = smooth & ~near_detail
     random = smooth & (peaks < random_peak_cut)
     mask = np.where(smooth, wide, narrow).astype(np.uint8)
     mask[random] = 1
@@ -854,6 +863,7 @@ def hybrid_lama_roi(
     inverse_source = inverse
     large_detail = np.zeros_like(spectral_detail)
     scunet_trust = np.zeros_like(weight2d)
+    scu_inverse = None
     try:
         corrected_full = correct_inverse_compression(recovered, method=correction)
         corrected = watermark_roi(corrected_full)
@@ -908,8 +918,9 @@ def hybrid_lama_roi(
                 except Exception:
                     pass
                 trust = np.clip(ndimage.gaussian_filter(trust, 0.7), 0.0, 1.0)
+                trust *= float(os.environ.get("JM_SCUNET_TRUST_SCALE", "1.0"))
                 inverse_source = inverse_source * (1.0 - trust[..., None]) + scu_inverse * trust[..., None]
-                scunet_trust = trust
+                scunet_trust = trust if os.environ.get("JM_SCUNET_FINAL", "1") != "0" else np.zeros_like(trust)
             except Exception:
                 pass
     except Exception:
@@ -924,13 +935,27 @@ def hybrid_lama_roi(
     crop_y0 = h - crop.shape[0]
     roi_y0 = h - th - crop_y0
     lama = crop[roi_y0 : roi_y0 + th, :tw]
-    # Where SCUNet is structurally trustworthy it is a better final source
-    # than generative inpainting: LaMa often synthesizes faint granular texture
-    # in soft continuous-tone regions, while SCUNet preserves the true contour
-    # without the watermark-shaped compression residue.  Random natural grain
-    # produces a large low-frequency SCUNet/DRUNet difference and therefore
-    # keeps trust near zero, so those areas continue to use LaMa.
-    final_weight2d = weight2d * (1.0 - scunet_trust)
+    # SCUNet supplies a strong independent restoration, but generative LaMa is
+    # often cleaner on truly flat or smooth content.  Rather than globally
+    # trusting either model, use their low-frequency consensus as a local
+    # plausibility test for the inpainting result.
+    if scu_inverse is not None and os.environ.get("JM_LAMA_CONSENSUS", "1") != "0":
+        # Validate generative inpainting against the independent SCUNet
+        # restoration.  Large low-frequency disagreement usually means LaMa has
+        # hallucinated nearby colored/detail content into a flat region (or has
+        # invented texture), while small disagreement means both restorations
+        # describe the same underlying surface and LaMa's cleaner fill is safe.
+        lama_diff = np.mean(np.abs(lama.astype(np.float32) - scu_inverse), axis=2)
+        lama_diff = ndimage.gaussian_filter(lama_diff, 4.0)
+        lama_conf = np.clip((14.0 - lama_diff) / 10.0, 0.0, 1.0).astype(np.float32)
+        lama_conf = np.clip(ndimage.gaussian_filter(lama_conf, 0.5), 0.0, 1.0)
+    else:
+        lama_conf = np.ones_like(weight2d)
+    if os.environ.get("JM_USE_SCUNET_FINAL_GATE", "0") != "0":
+        scu_gate = 1.0 - scunet_trust
+    else:
+        scu_gate = np.ones_like(scunet_trust)
+    final_weight2d = weight2d * scu_gate * lama_conf
     weight = final_weight2d[..., None]
     return np.rint(inverse_source * (1.0 - weight) + lama * weight).clip(0, 255).astype(np.uint8)
 

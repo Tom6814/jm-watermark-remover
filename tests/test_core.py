@@ -1,6 +1,6 @@
 import numpy as np
 
-from jm_watermark_remover.core import _correction_crop, _paste_correction_crop, adaptive_lama_weight, detect_watermark, inverse_alpha_adaptive, random_aware_lama_mask, remove_watermark, spectral_maps, template
+from jm_watermark_remover.core import _correction_crop, _paste_correction_crop, adaptive_lama_weight, detect_watermark, inverse_alpha_adaptive, random_aware_lama_mask, remove_watermark, spectral_maps, oscillation_maps, template
 
 
 def synthetic(background_value=32, shape=(320, 480), passes=1):
@@ -78,6 +78,14 @@ def test_periodic_detail_gets_more_inverse_protection_than_random_noise():
     mask = random_aware_lama_mask(rw, rp)
     assert mask.shape == template().shape
     assert set(np.unique(mask)).issubset({0, 1})
+
+
+def test_low_contrast_checkerboard_oscillation_is_detected():
+    yy, xx = np.indices((70, 230))
+    checker = (128 + 8 * ((xx + yy) % 3 == 0) - 3 * ((xx + yy) % 3 != 0)).astype(np.float32)
+    random = np.random.default_rng(4).normal(128, 8, (70, 230)).astype(np.float32)
+    assert oscillation_maps(checker).mean() > 0.25
+    assert oscillation_maps(random).mean() < 0.1
 
 
 def test_correction_crop_reflects_short_and_narrow_images():

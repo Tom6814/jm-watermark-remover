@@ -427,43 +427,42 @@ def oscillation_maps(gray: np.ndarray, patch: int = 32, stride: int = 4) -> np.n
     ph, pw = gray.shape
     pad = patch // 2
     padded = np.pad(gray, pad, mode="edge")
-    ys = list(range(0, ph, stride))
-    xs = list(range(0, pw, stride))
-    yy, xx = np.indices((patch, patch))
-    design = np.c_[xx.ravel(), yy.ravel(), np.ones(patch * patch)]
-    design_pinv = np.linalg.pinv(design)
-    small = np.zeros((len(ys), len(xs)), np.float32)
+    windows = np.lib.stride_tricks.sliding_window_view(padded, (patch, patch))
+    windows = windows[::stride, ::stride]
+    ny, nx = windows.shape[:2]
+    patches = windows.reshape(ny * nx, patch * patch).astype(np.float32, copy=True)
 
-    for iy, y in enumerate(ys):
-        for ix, x in enumerate(xs):
-            patch_pixels = padded[y : y + patch, x : x + patch]
-            coef = design_pinv @ patch_pixels.ravel()
-            patch_pixels = patch_pixels - (coef[0] * xx + coef[1] * yy + coef[2])
-            patch_pixels = patch_pixels - patch_pixels.mean()
-            variance = float(np.mean(patch_pixels * patch_pixels))
-            if variance < 4.0:
-                continue
-            best = 0.0
-            for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
-                corr = []
-                for k in range(1, 7):
-                    oy = dy * k
-                    ox = dx * k
-                    if ox >= 0:
-                        aa = patch_pixels[oy:, ox:]
-                        bb = patch_pixels[: patch - oy, : patch - ox]
-                    else:
-                        aa = patch_pixels[oy:, :ox]
-                        bb = patch_pixels[: patch - oy, -ox:]
-                    corr.append(float(np.mean(aa * bb) / variance))
-                for k in range(1, 4):
-                    negative = max(0.0, -corr[k - 1])
-                    if negative <= 0.0:
-                        continue
-                    positive = max(corr[k : min(6, 2 * k + 3)])
-                    if positive > 0.0:
-                        best = max(best, float(np.sqrt(negative * positive)))
-            small[iy, ix] = best
+    yy, xx = np.indices((patch, patch))
+    design = np.c_[xx.ravel(), yy.ravel(), np.ones(patch * patch)].astype(np.float32)
+    design_pinv = np.linalg.pinv(design).astype(np.float32)
+    coef = patches @ design_pinv.T
+    patches -= coef @ design.T
+    patches -= patches.mean(axis=1, keepdims=True)
+    variance = np.mean(patches * patches, axis=1) + 1e-9
+    patches3 = patches.reshape(-1, patch, patch)
+    best = np.zeros(len(patches), np.float32)
+
+    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        corr = []
+        for k in range(1, 7):
+            oy = dy * k
+            ox = dx * k
+            if ox >= 0:
+                aa = patches3[:, oy:, ox:]
+                bb = patches3[:, : patch - oy, : patch - ox]
+            else:
+                aa = patches3[:, oy:, :ox]
+                bb = patches3[:, : patch - oy, -ox:]
+            corr.append(np.mean(aa * bb, axis=(1, 2)) / variance)
+        corr = np.stack(corr, axis=1)
+        for k in range(1, 4):
+            negative = np.maximum(0.0, -corr[:, k - 1])
+            positive = corr[:, k : min(6, 2 * k + 3)].max(axis=1)
+            score = np.sqrt(negative * np.maximum(0.0, positive))
+            best = np.maximum(best, score.astype(np.float32))
+
+    best[variance < 4.0] = 0.0
+    small = best.reshape(ny, nx)
     return cv2.resize(small, (pw, ph), interpolation=cv2.INTER_LINEAR).astype(np.float32)
 
 

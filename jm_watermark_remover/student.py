@@ -765,19 +765,36 @@ def load_onnx_student_model(path: str | Path):
     return session, cfg
 
 
+def _attenuate_lossless(recovered: np.ndarray, corrected: np.ndarray, noise_ratio: float) -> np.ndarray:
+    """Fade the correction out for near-lossless inputs.
+
+    Without compression noise the alpha inversion is already mathematically
+    exact, so any learned correction can only inject error.  The noise ratio
+    is ~0.6 median for lossless inputs and ~2-3+ for compressed ones; ramp
+    the correction in between 0.8 and 1.6.
+    """
+    if noise_ratio >= 1.6:
+        return corrected
+    w = min(max((noise_ratio - 0.8) / 0.8, 0.0), 1.0)
+    if w <= 0.0:
+        return recovered.astype(np.float32).copy()
+    return recovered.astype(np.float32) * (1.0 - w) + corrected.astype(np.float32) * w
+
+
 def correct_with_student(observed: np.ndarray, recovered: np.ndarray, model_path: str | Path | None = None) -> np.ndarray:
     """Restore the bottom-left tile with the compact end-to-end network."""
     skip_ratio = float(os.environ.get("JM_STUDENT_SKIP_RATIO", "0"))
-    if skip_ratio > 0:
-        probe = recovered[-min(112, recovered.shape[0]) :, : min(256, recovered.shape[1])]
-        if inverse_watermark_noise_ratio(probe) < skip_ratio:
-            return recovered.astype(np.float32).copy()
+    probe = recovered[-min(112, recovered.shape[0]) :, : min(256, recovered.shape[1])]
+    noise_ratio = inverse_watermark_noise_ratio(probe)
+    if skip_ratio > 0 and noise_ratio < skip_ratio:
+        return recovered.astype(np.float32).copy()
     resolved_path = Path(model_path) if model_path is not None else student_model_path()
     if resolved_path.suffix.lower() == ".onnx":
         session, cfg = load_onnx_student_model(resolved_path)
         inp, meta = _prepare_input(observed, recovered, cfg)
         pred = session.run([session.get_outputs()[0].name], {session.get_inputs()[0].name: inp})[0]
-        return smooth_surface_correction(recovered, _insert_prediction(recovered, pred, meta))
+        corrected = smooth_surface_correction(recovered, _insert_prediction(recovered, pred, meta))
+        return _attenuate_lossless(recovered, corrected, noise_ratio)
 
     torch, _, _ = _torch()
     model = load_student_model(model_path)
@@ -811,4 +828,5 @@ def correct_with_student(observed: np.ndarray, recovered: np.ndarray, model_path
             residual = raw
         residual = residual * float(cfg.get("residual_scale", 1.0))
         pred = torch.clamp(x + residual * gate, 0, 1)
-    return smooth_surface_correction(recovered, _insert_prediction(recovered, pred.numpy(), meta))
+    corrected = smooth_surface_correction(recovered, _insert_prediction(recovered, pred.numpy(), meta))
+    return _attenuate_lossless(recovered, corrected, noise_ratio)

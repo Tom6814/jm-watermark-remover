@@ -332,12 +332,12 @@ def _lama_inpaint_crop(
     import torch
 
     h, w = recovered.shape[:2]
-    # LaMa's fixed input is 256 px tall, while the watermark always touches the
-    # bottom edge.  Reserve part of that height for reflected context below the
-    # edge so the model does not have to hallucinate the lowest rows in isolation.
-    bottom_context = 64
-    crop_h = min(256 - bottom_context, h)
-    crop_w = min(512, w)
+    # LaMa only needs enough context around the fixed-size bottom-left
+    # watermark.  A 160x320 input is visually equivalent to the original
+    # 256x512 context on validation pages but several times cheaper on CPU.
+    bottom_context = 32
+    crop_h = min(160 - bottom_context, h)
+    crop_w = min(320, w)
     y0 = h - crop_h
     crop = np.rint(recovered[y0:h, :crop_w]).clip(0, 255).astype(np.uint8)
 
@@ -351,11 +351,11 @@ def _lama_inpaint_crop(
         if wm.shape != template().shape:
             raise ValueError(f"mask_roi shape must be {template().shape}, got {wm.shape}")
 
-    pad_bottom = 256 - crop_h
-    pad_w = 512 - crop_w
+    pad_bottom = 160 - crop_h
+    pad_w = 320 - crop_w
     if pad_bottom or pad_w:
         crop = cv2.copyMakeBorder(crop, 0, pad_bottom, 0, pad_w, cv2.BORDER_REFLECT)
-    mask = np.zeros((256, 512), np.uint8)
+    mask = np.zeros((160, 320), np.uint8)
     roi_top_in_crop = h - template().shape[0] - y0
     mask[roi_top_in_crop : roi_top_in_crop + template().shape[0], : template().shape[1]] = wm
 
@@ -1016,18 +1016,31 @@ def denoise_recovered_roi(recovered: np.ndarray, mode: str = "bm3d", strength: f
 
 def remove_watermark(
     arr: np.ndarray,
-    denoise: str = "auto",
+    denoise: str = "student",
     strength: float = 9.0,
     jpeg_qtable: np.ndarray | None = None,
     lama_model: str | Path | None = None,
     energy_cut: float = 7.0,
     correction: str = "auto",
+    student_model: str | Path | None = None,
+    student_passes: int = 1,
 ) -> np.ndarray:
     t = template()
     out = arr.copy()
     h, w = arr.shape[:2]
     th, tw = t.shape
     recovered, _ = inverse_alpha_adaptive(arr)
+    if denoise == "student":
+        from .student import correct_with_student
+
+        restored = recovered.astype(np.float32)
+        for _ in range(max(1, int(student_passes))):
+            restored = correct_with_student(arr, restored, student_model)
+        final = arr.astype(np.float32).copy()
+        copy_h = min(128, h)
+        copy_w = min(320, w)
+        final[-copy_h:, :copy_w] = restored[-copy_h:, :copy_w]
+        return np.rint(final).clip(0, 255).astype(np.uint8)
     if jpeg_qtable is not None:
         recovered = project_jpeg_luma(recovered, jpeg_qtable)
 
@@ -1087,7 +1100,7 @@ def process_image(
     *,
     threshold: float = DEFAULT_THRESHOLD,
     force: bool = False,
-    denoise: str = "auto",
+    denoise: str = "student",
     strength: float = 9.0,
     copy_unmarked: bool = True,
     image_format: str = "png",
@@ -1096,6 +1109,8 @@ def process_image(
     lama_model: str | Path | None = None,
     energy_cut: float = 7.0,
     correction: str = "auto",
+    student_model: str | Path | None = None,
+    student_passes: int = 1,
 ) -> ProcessResult:
     src = Path(input_path)
     dst = Path(output_path)
@@ -1126,6 +1141,8 @@ def process_image(
             lama_model=lama_model,
             energy_cut=energy_cut,
             correction=correction,
+            student_model=student_model,
+            student_passes=student_passes,
         )
         save_output(cleaned, dst, image_format=image_format, quality=quality)
         return ProcessResult(src, dst, detection, changed=True)

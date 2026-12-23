@@ -13,12 +13,16 @@ dependencies = [
   "scipy>=1.10",
   "opencv-python-headless>=4.8",
   "bm3d>=4.0",
+  "onnxruntime>=1.16",
 ]
 
 [project.optional-dependencies]
 lama = [
   "torch>=2.0",
   "einops>=0.7",
+]
+student-onnx = [
+  "onnxruntime>=1.16",
 ]
 
 [project.scripts]
@@ -29,4 +33,4 @@ jm-clean = "jm_watermark_remover.cli:main"
 include = ["jm_watermark_remover*"]
 
 [tool.setuptools.package-data]
-jm_watermark_remover = ["data/*.npz", "data/*.pt", "licenses/*LICENSE"]
+jm_watermark_remover = ["data/*.npz", "data/*.pt", "data/*.onnx", "data/*.onnx.data", "data/*.onnx.json", "licenses/*LICENSE"]

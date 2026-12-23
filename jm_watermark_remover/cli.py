@@ -34,11 +34,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("output", type=Path, help="输出文件或目录")
     p.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="水印检测阈值（默认：%(default)s）")
     p.add_argument("--force", action="store_true", help="即使未检测到水印也强制处理")
-    p.add_argument("--denoise", choices=["auto", "hybrid", "lama", "bm3d", "nlm", "adaptive", "median", "none"], default="auto", help="残影清理模式（默认：%(default)s）")
+    p.add_argument("--denoise", choices=["auto", "hybrid", "lama", "student", "bm3d", "nlm", "adaptive", "median", "none"], default="student", help="残影清理模式（默认：%(default)s）")
     p.add_argument("--strength", type=float, default=9.0, help="传统降噪强度，1-30（默认：%(default)s）")
     p.add_argument("--lama-model", type=Path, help="big-lama TorchScript 模型路径；缺省时自动下载")
     p.add_argument("--energy-cut", type=float, default=7.0, help="混合模式中保留画面细节的频谱能量阈值（默认：%(default)s）")
     p.add_argument("--correction", choices=["auto", "drunet", "small", "none"], default="auto", help="压缩残影校正模型（默认：%(default)s）")
+    p.add_argument("--student-model", type=Path, help="专用小型学生模型路径；仅 --denoise student 使用")
+    p.add_argument("--student-passes", type=int, default=1, help="学生模型迭代次数（默认：%(default)s）")
     p.add_argument("--skip-unmarked", action="store_true", help="不复制未检测到水印的图片")
     p.add_argument("--format", choices=["png", "jpeg", "jpg", "webp", "original"], default="png", help="输出格式；PNG 无损（默认：%(default)s）")
     p.add_argument("--quality", type=int, default=95, help="JPEG/WebP 输出质量（默认：%(default)s）")
@@ -91,6 +93,8 @@ def main(argv: list[str] | None = None) -> int:
             lama_model=args.lama_model,
             energy_cut=args.energy_cut,
             correction=args.correction,
+            student_model=args.student_model,
+            student_passes=args.student_passes,
         )
         if result.error:
             errors += 1

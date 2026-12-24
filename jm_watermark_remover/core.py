@@ -1086,6 +1086,9 @@ def save_output(arr: np.ndarray, path: Path, image_format: str = "png", quality:
     img = Image.fromarray(arr, "RGB")
     fmt = output_format_for(path, image_format)
     kwargs = {}
+    if fmt == "PNG":
+        # Lossless either way; level 4 halves encode time for ~3% larger files.
+        kwargs["compress_level"] = int(os.environ.get("JM_PNG_COMPRESS_LEVEL", "4"))
     if fmt in {"JPEG", "WEBP"}:
         kwargs["quality"] = quality
     if fmt == "JPEG":

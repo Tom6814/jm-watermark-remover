@@ -95,10 +95,10 @@ LaMa 模型来源：[Sanster/models](https://github.com/Sanster/models/releases/
 jm-clean input.webp output.png
 ```
 
-批量处理目录：
+批量处理目录（自动按 CPU 核数并行，可用 `-j` 指定进程数）：
 
 ```bash
-jm-clean input_dir output_dir --report report.csv
+jm-clean input_dir output_dir --report report.csv -j 4
 ```
 
 保持原始图片格式：

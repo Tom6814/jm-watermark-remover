@@ -2,10 +2,25 @@ from __future__ import annotations
 
 import argparse
 import csv
+import multiprocessing
+import os
 import sys
 from pathlib import Path
 
 from .core import DEFAULT_THRESHOLD, SUPPORTED_EXTENSIONS, process_image
+
+
+def _worker_init() -> None:
+    # Parallel workers each use a single thread everywhere: N workers on N cores
+    # beat N workers times M library threads fighting over the same cores.
+    for var in ("JM_ONNX_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ.setdefault(var, "1")
+
+
+def _worker(job):
+    src, rel, dst, kwargs = job
+    result = process_image(src, dst, **kwargs)
+    return src, rel, dst, result
 
 
 def image_files(root: Path):
@@ -46,6 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quality", type=int, default=95, help="JPEG/WebP 输出质量（默认：%(default)s）")
     p.add_argument("--jpeg-project", action="store_true", help="启用实验性的 JPEG 系数格点约束")
     p.add_argument("--report", type=Path, help="写出 CSV 检测与处理报告")
+    p.add_argument("--jobs", "-j", type=int, default=0, help="并行处理的进程数；0 表示自动（按 CPU 核数，仅目录批处理时生效，默认：%(default)s）")
     p.add_argument("--quiet", action="store_true")
     return p
 
@@ -70,32 +86,43 @@ def main(argv: list[str] | None = None) -> int:
     copied = 0
     skipped = 0
 
-    for src, rel in jobs:
+    def dst_for(src, rel):
         if input_is_file:
             if out.suffix:
-                dst = out
-            else:
-                dst = out / output_name(src.name, args.format)
-        else:
-            dst = out / output_name(rel, args.format)
+                return out
+            return out / output_name(src.name, args.format)
+        return out / output_name(rel, args.format)
 
-        result = process_image(
-            src,
-            dst,
-            threshold=args.threshold,
-            force=args.force,
-            denoise=args.denoise,
-            strength=args.strength,
-            copy_unmarked=not args.skip_unmarked,
-            image_format=args.format,
-            quality=args.quality,
-            jpeg_project=args.jpeg_project,
-            lama_model=args.lama_model,
-            energy_cut=args.energy_cut,
-            correction=args.correction,
-            student_model=args.student_model,
-            student_passes=args.student_passes,
-        )
+    kwargs = dict(
+        threshold=args.threshold,
+        force=args.force,
+        denoise=args.denoise,
+        strength=args.strength,
+        copy_unmarked=not args.skip_unmarked,
+        image_format=args.format,
+        quality=args.quality,
+        jpeg_project=args.jpeg_project,
+        lama_model=args.lama_model,
+        energy_cut=args.energy_cut,
+        correction=args.correction,
+        student_model=args.student_model,
+        student_passes=args.student_passes,
+    )
+    job_args = [(src, rel, dst_for(src, rel), kwargs) for src, rel in jobs]
+
+    workers = args.jobs
+    if workers <= 0:
+        workers = min(len(jobs), os.cpu_count() or 1) if len(jobs) > 1 else 1
+    workers = max(1, min(workers, len(jobs)))
+
+    if workers > 1:
+        pool = multiprocessing.Pool(workers, initializer=_worker_init)
+        results_iter = pool.imap(_worker, job_args, chunksize=1)
+    else:
+        pool = None
+        results_iter = (_worker(j) for j in job_args)
+
+    for src, rel, dst, result in results_iter:
         if result.error:
             errors += 1
             status = "error"
@@ -123,6 +150,10 @@ def main(argv: list[str] | None = None) -> int:
                 detail += f" error={result.error}"
             status_name = {"cleaned": "已去水印", "copied-unmarked": "无水印复制", "skipped-unmarked": "无水印跳过", "error": "错误"}.get(status, status)
             print(f"{status_name:10s} {detail:18s} {src}")
+
+    if pool is not None:
+        pool.close()
+        pool.join()
 
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

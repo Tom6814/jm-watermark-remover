@@ -1,0 +1,1 @@
+{"channels": 64, "blocks": 16, "arch": "pix2", "in_channels": 29, "tile": [112, 256], "norm": "group", "residual_scale": 1.0, "head": "hybridatt", "surface_input": true, "amount_scale": 0.8, "amount_max": 1.2, "bias_scale": 0.12, "detail_scale": 0.1}

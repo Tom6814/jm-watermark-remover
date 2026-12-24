@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 from scipy import ndimage
 
-from .core import adaptive_lama_weight, large_scale_structure, template
+from .core import adaptive_lama_weight, large_scale_structure, template, right_template
 
 TILE_H = 112
 TILE_W = 256
@@ -216,20 +216,21 @@ def compression_noise_features_tile(inverse_tile: np.ndarray) -> np.ndarray:
     return out
 
 
-def inverse_watermark_noise_ratio(tile: np.ndarray) -> float:
+def inverse_watermark_noise_ratio(tile: np.ndarray, variant: str = "left") -> float:
     """Estimate excess watermark-core noise relative to nearby watermark-free margins."""
     try:
-        roi = tile[-70:, :230].astype(np.float32)
+        roi = tile[-70:, :230 if variant == "left" else 246].astype(np.float32)
         lum = roi.mean(axis=2)
         hp = np.abs(lum - ndimage.gaussian_filter(lum, 0.8))
         noise = ndimage.gaussian_filter(hp, 1.0)
         margin = np.zeros_like(lum, dtype=bool)
         margin[:18, :] = True
-        margin[:, 205:] = True
-        t = template()
+        t = template() if variant == "left" else right_template()
         alpha = np.zeros_like(lum, dtype=bool)
         th, tw = t.shape
         alpha[-th:, :tw] = t.alpha > 0.02
+        if variant == "left":
+            margin[:, 205:] = True
         if not np.any(margin) or not np.any(alpha):
             return 0.0
         margin_noise = float(np.percentile(noise[margin], 60))
@@ -852,6 +853,25 @@ def load_onnx_student_model(path: str | Path):
     return session, cfg
 
 
+def _attenuate_right(recovered: np.ndarray, corrected: np.ndarray, inp: np.ndarray, cfg) -> np.ndarray:
+    """Compression-aware gate for right-watermark inputs.
+
+    The watermark noise ratio cannot separate lossless from compressed inputs
+    when the content near the corner is itself noisy (halftone/texture), but
+    the compression-strength input channel can: lossless reads ~0.10 at p80,
+    real compressed inputs 0.27+.
+    """
+    nstruct = int(cfg.get("in_channels", 29)) - 18
+    comp = inp[0, 11:11 + nstruct][5]
+    p80 = float(np.percentile(comp, 80))
+    w = min(max((p80 - 0.15) / 0.15, 0.0), 1.0)
+    if w <= 0.0:
+        return recovered.astype(np.float32).copy()
+    if w >= 1.0:
+        return corrected
+    return recovered.astype(np.float32) * (1.0 - w) + corrected.astype(np.float32) * w
+
+
 def _attenuate_lossless(recovered: np.ndarray, corrected: np.ndarray, noise_ratio: float) -> np.ndarray:
     """Fade the correction out for near-lossless inputs.
 
@@ -868,19 +888,32 @@ def _attenuate_lossless(recovered: np.ndarray, corrected: np.ndarray, noise_rati
     return recovered.astype(np.float32) * (1.0 - w) + corrected.astype(np.float32) * w
 
 
+def student_right_model_path() -> Path:
+    from importlib import resources
+
+    return Path(str(resources.files("jm_watermark_remover.data") / "student_right.onnx"))
+
+
 def correct_with_student(observed: np.ndarray, recovered: np.ndarray, model_path: str | Path | None = None, variant: str = "left") -> np.ndarray:
     """Restore the bottom-left tile with the compact end-to-end network."""
     skip_ratio = float(os.environ.get("JM_STUDENT_SKIP_RATIO", "0"))
     probe = recovered[-min(112, recovered.shape[0]) :, : min(256, recovered.shape[1])]
-    noise_ratio = inverse_watermark_noise_ratio(probe)
+    noise_ratio = inverse_watermark_noise_ratio(probe, variant)
     if skip_ratio > 0 and noise_ratio < skip_ratio:
         return recovered.astype(np.float32).copy()
-    resolved_path = Path(model_path) if model_path is not None else student_model_path()
+    if model_path is not None:
+        resolved_path = Path(model_path)
+    elif variant == "right" and student_right_model_path().exists():
+        resolved_path = student_right_model_path()
+    else:
+        resolved_path = student_model_path()
     if resolved_path.suffix.lower() == ".onnx":
         session, cfg = load_onnx_student_model(resolved_path)
         inp, meta = _prepare_input(observed, recovered, cfg, variant)
         pred = session.run([session.get_outputs()[0].name], {session.get_inputs()[0].name: inp})[0]
         corrected = smooth_surface_correction(recovered, _insert_prediction(recovered, pred, meta), variant)
+        if variant == "right":
+            return _attenuate_right(recovered, corrected, inp, cfg)
         return _attenuate_lossless(recovered, corrected, noise_ratio)
 
     torch, _, _ = _torch()
@@ -916,4 +949,6 @@ def correct_with_student(observed: np.ndarray, recovered: np.ndarray, model_path
         residual = residual * float(cfg.get("residual_scale", 1.0))
         pred = torch.clamp(x + residual * gate, 0, 1)
     corrected = smooth_surface_correction(recovered, _insert_prediction(recovered, pred.numpy(), meta), variant)
+    if variant == "right":
+        return _attenuate_right(recovered, corrected, inp, cfg)
     return _attenuate_lossless(recovered, corrected, noise_ratio)

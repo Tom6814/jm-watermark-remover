@@ -1314,7 +1314,10 @@ def process_image(
             copy_h = min(128, hh)
             copy_w = min(320, ww)
             final[-copy_h:, :copy_w] = restored[-copy_h:, :copy_w]
-            cleaned = np.roll(np.rint(final).clip(0, 255).astype(np.uint8), -246, axis=1)
+            unrolled = np.roll(final, -246, axis=1)
+            cleaned = np.roll(work, -246, axis=1)
+            cleaned[-copy_h:, ww - copy_w:] = unrolled[-copy_h:, ww - copy_w:]
+            cleaned = np.rint(cleaned).clip(0, 255).astype(np.uint8)
         else:
             work = _shift_right_watermark(arr, getattr(detection, "shift", _RIGHT_SHIFT)) if right else arr
             cleaned = remove_watermark(

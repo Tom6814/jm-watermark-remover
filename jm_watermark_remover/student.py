@@ -102,6 +102,10 @@ def _classes():
     return StudentNet
 
 
+_STRUCT_CACHE: dict = {}
+_STRUCT_CACHE_ORDER: list = []
+
+
 def structure_features_tile(inverse_tile: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Return structural feature channels and the exact-detail loss mask for a tile.
 
@@ -109,7 +113,24 @@ def structure_features_tile(inverse_tile: np.ndarray) -> tuple[np.ndarray, np.nd
     evidence used by the hybrid teacher.  Providing them explicitly lets the
     compact student stay small instead of spending its limited receptive field
     rediscovering Fourier peaks and elongated structures.
+
+    The same inverse tile is analyzed both for the model input and for the
+    surface-correction structure gate, so results are memoized by content hash;
+    cached entries are the identical arrays, making the reuse bit-exact.
     """
+    key = (inverse_tile.shape, str(inverse_tile.dtype), hash(inverse_tile.tobytes()))
+    cached = _STRUCT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    result = _structure_features_tile_impl(inverse_tile)
+    _STRUCT_CACHE[key] = result
+    _STRUCT_CACHE_ORDER.append(key)
+    while len(_STRUCT_CACHE_ORDER) > 8:
+        _STRUCT_CACHE.pop(_STRUCT_CACHE_ORDER.pop(0), None)
+    return result
+
+
+def _structure_features_tile_impl(inverse_tile: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     features = np.zeros((5, inverse_tile.shape[0], inverse_tile.shape[1]), np.float32)
     detail_out = np.zeros(inverse_tile.shape[:2], np.float32)
     roi = inverse_tile[-70:, :230].astype(np.float32)

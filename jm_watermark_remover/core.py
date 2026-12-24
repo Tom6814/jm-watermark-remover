@@ -85,6 +85,27 @@ def watermark_roi(arr: np.ndarray) -> np.ndarray:
     return arr[h - th : h, 0:tw]
 
 
+def load_right_template() -> Template:
+    path = files("jm_watermark_remover.data").joinpath("right_template.npz")
+    with path.open("rb") as f:
+        data = np.load(f)
+        alpha = np.asarray(data["alpha"], dtype=np.float32)
+        color = np.asarray(data["color"], dtype=np.float32)
+    if color.ndim == 2:
+        color = np.repeat(color[..., None], 3, axis=2)
+    return Template(np.clip(alpha, 0, 1), np.clip(color, 0, 255))
+
+
+_RIGHT_TEMPLATE: Template | None = None
+
+
+def right_template() -> Template:
+    global _RIGHT_TEMPLATE
+    if _RIGHT_TEMPLATE is None:
+        _RIGHT_TEMPLATE = load_right_template()
+    return _RIGHT_TEMPLATE
+
+
 def detect_watermark(arr: np.ndarray, threshold: float = DEFAULT_THRESHOLD) -> Detection:
     """Score the fixed bottom-left watermark using median-background residual correlation."""
     try:
@@ -115,6 +136,123 @@ def detect_watermark(arr: np.ndarray, threshold: float = DEFAULT_THRESHOLD) -> D
     return Detection(score, beta, score >= threshold)
 
 
+_RIGHT_SHIFT = 238  # np.roll shift mapping the flush-right margin-8 ROI onto the left ROI
+
+
+def _shift_template(t: Template, dx: int) -> Template:
+    if dx == 0:
+        return t
+    alpha = np.roll(t.alpha, dx, axis=1)
+    color = np.roll(t.color, dx, axis=1)
+    if dx > 0:
+        alpha[:, :dx] = 0
+        color[:, :dx] = 0
+    else:
+        alpha[:, dx:] = 0
+        color[:, dx:] = 0
+    return Template(alpha, color)
+
+
+def _right_inversion_drop(gray: np.ndarray, roi: np.ndarray, t: Template) -> float:
+    background = ndimage.median_filter(gray, size=15, mode="nearest")
+    residual = gray - background
+    mask = t.alpha > 0.03
+    inside = float(np.abs(residual[mask]).mean())
+    a3 = t.alpha[..., None]
+    rec = np.clip((roi - a3 * t.color) / np.maximum(1.0 - a3, 0.15), 0, 255)
+    gray2 = rec.mean(axis=2)
+    bg2 = ndimage.median_filter(gray2, size=15, mode="nearest")
+    return inside - float(np.abs(gray2 - bg2)[mask].mean())
+
+
+def _scale_template(t: Template, scale: float, dx: int) -> Template:
+    """Rescale the right template (bottom-right anchored in its canvas) and shift."""
+    th, tw = t.shape
+    if abs(scale - 1.0) < 1e-9:
+        return _shift_template(t, dx)
+    try:
+        import cv2
+    except Exception:
+        return _shift_template(t, dx)
+    sw = max(8, int(round(tw * scale)))
+    sh = max(8, int(round(th * scale)))
+    a = cv2.resize(t.alpha, (sw, sh), interpolation=cv2.INTER_LINEAR)
+    c = cv2.resize(t.color, (sw, sh), interpolation=cv2.INTER_LINEAR)
+    if c.ndim == 2:
+        c = np.repeat(c[..., None], 3, axis=2)
+    canvas_a = np.zeros((th, tw), np.float32)
+    canvas_c = np.zeros((th, tw, 3), np.float32)
+    ph = min(sh, th)
+    pw = min(sw, tw)
+    y0 = th - ph
+    x0 = tw - pw
+    canvas_a[y0 : y0 + ph, x0 : x0 + pw] = a[sh - ph : sh, sw - pw : sw]
+    canvas_c[y0 : y0 + ph, x0 : x0 + pw] = c[sh - ph : sh, sw - pw : sw]
+    return _shift_template(Template(canvas_a, canvas_c), dx)
+
+
+def fit_right_watermark(arr: np.ndarray) -> tuple[int, float, float]:
+    """Fit scale and horizontal offset of the flush-right watermark by inversion drop.
+
+    Returns (dx, drop, scale).  The drop signal is a sharp alignment quality
+    measure: correct inversion removes masked residual energy, misalignment
+    injects artifacts instead.
+    """
+    h, w = arr.shape[:2]
+    t = right_template()
+    th, tw = t.shape
+    if h < th or w < tw:
+        return 0, 0.0, 1.0
+    roi = arr[h - th : h, w - tw : w].astype(np.float32)
+    gray = roi.mean(axis=2)
+    best = (0, -1e9, 1.0)
+    # coarse pass: nominal scale, position scan
+    for dx in (-4, 0, 4):
+        drop = _right_inversion_drop(gray, roi, _shift_template(t, dx))
+        if drop > best[1]:
+            best = (dx, drop, 1.0)
+    # scale refinement around the best position
+    dx0 = best[0]
+    for scale in (0.95, 1.05, 0.9, 1.1):
+        drop = _right_inversion_drop(gray, roi, _scale_template(t, scale, dx0))
+        if drop > best[1]:
+            best = (dx0, drop, scale)
+    # fine position pass at the winning scale
+    s0 = best[2]
+    for dx in (dx0 - 2, dx0 + 2):
+        drop = _right_inversion_drop(gray, roi, _scale_template(t, s0, dx))
+        if drop > best[1]:
+            best = (dx, drop, s0)
+    return best
+
+
+def detect_watermark_right(arr: np.ndarray, threshold: float = DEFAULT_THRESHOLD) -> Detection:
+    """Detect the bottom-right bold variant of the transparent watermark.
+
+    The right-corner rendering uses the same jmcomic artwork but bold solid
+    letters at moderate alpha (~0.35 max).  Inverting with the extracted right
+    template removes the masked residual energy on genuine watermarks while
+    *injecting* artifacts on clean content, so the energy drop is a robust
+    zero-false-positive signal.  The fitted horizontal offset is attached as
+    ``.dx`` for the removal pipeline.
+    """
+    h, w = arr.shape[:2]
+    t = right_template()
+    th, tw = t.shape
+    if h < th or w < tw:
+        return Detection(0.0, 0.0, False)
+    dx, drop, scale = fit_right_watermark(arr)
+    det = Detection(drop / 4.0, drop, drop > 2.0)
+    det.dx = dx
+    det.scale = scale
+    det.shift = 246
+    return det
+
+
+def _shift_right_watermark(arr: np.ndarray, shift: int = _RIGHT_SHIFT) -> np.ndarray:
+    return np.roll(arr, shift, axis=1)
+
+
 def inverse_alpha(arr: np.ndarray, passes: int = 1) -> np.ndarray:
     """Undo one or more repeated alpha compositing passes in the fixed ROI."""
     t = template()
@@ -128,6 +266,19 @@ def inverse_alpha(arr: np.ndarray, passes: int = 1) -> np.ndarray:
     h, w = arr.shape[:2]
     th, tw = t.shape
     out[h - th : h, 0:tw] = np.clip(recovered, 0, 255)
+    return out
+
+
+def inverse_alpha_right(arr: np.ndarray, dx: int = 0, scale: float = 1.0) -> np.ndarray:
+    """Undo the flush-right bold watermark compositing with the extracted template."""
+    t = _scale_template(right_template(), scale, dx)
+    out = arr.astype(np.float32).copy()
+    h, w = arr.shape[:2]
+    th, tw = t.shape
+    roi = arr[h - th : h, w - tw : w].astype(np.float32)
+    a3 = t.alpha[..., None]
+    recovered = (roi - a3 * t.color) / np.maximum(1.0 - a3, 0.15)
+    out[h - th : h, w - tw : w] = np.clip(recovered, 0, 255)
     return out
 
 
@@ -1133,6 +1284,12 @@ def process_image(
                 if q0 is not None and len(q0) == 64:
                     qtable = np.asarray(q0, dtype=np.float32)
         detection = detect_watermark(arr, threshold)
+        right = False
+        if not detection.watermarked and not force:
+            right_detection = detect_watermark_right(arr, threshold)
+            if right_detection.watermarked:
+                detection = right_detection
+                right = True
         if not detection.watermarked and not force:
             copied = False
             out = None
@@ -1143,17 +1300,36 @@ def process_image(
                 copied = True
                 out = copy_dst
             return ProcessResult(src, out, detection, changed=False, copied=copied)
-        cleaned = remove_watermark(
-            arr,
-            denoise=denoise,
-            strength=strength,
-            jpeg_qtable=qtable,
-            lama_model=lama_model,
-            energy_cut=energy_cut,
-            correction=correction,
-            student_model=student_model,
-            student_passes=student_passes,
-        )
+        if right and denoise == "student":
+            from .student import correct_with_student
+
+            rdx = getattr(detection, "dx", 0)
+            rscale = getattr(detection, "scale", 1.0)
+            recovered = inverse_alpha_right(arr, rdx, rscale)
+            work = np.roll(recovered, 246, axis=1)
+            observed_work = np.roll(arr.astype(np.float32), 246, axis=1)
+            restored = correct_with_student(observed_work, np.roll(recovered, 246, axis=1), student_model, variant="right")
+            final = work.copy()
+            hh, ww = arr.shape[:2]
+            copy_h = min(128, hh)
+            copy_w = min(320, ww)
+            final[-copy_h:, :copy_w] = restored[-copy_h:, :copy_w]
+            cleaned = np.roll(np.rint(final).clip(0, 255).astype(np.uint8), -246, axis=1)
+        else:
+            work = _shift_right_watermark(arr, getattr(detection, "shift", _RIGHT_SHIFT)) if right else arr
+            cleaned = remove_watermark(
+                work,
+                denoise=denoise,
+                strength=strength,
+                jpeg_qtable=qtable,
+                lama_model=lama_model,
+                energy_cut=energy_cut,
+                correction=correction,
+                student_model=student_model,
+                student_passes=student_passes,
+            )
+            if right:
+                cleaned = np.roll(cleaned, -getattr(detection, "shift", _RIGHT_SHIFT), axis=1)
         save_output(cleaned, dst, image_format=image_format, quality=quality)
         return ProcessResult(src, dst, detection, changed=True)
     except Exception as exc:

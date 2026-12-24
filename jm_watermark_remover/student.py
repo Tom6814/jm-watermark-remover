@@ -239,9 +239,14 @@ def inverse_watermark_noise_ratio(tile: np.ndarray) -> float:
         return 1.0
 
 
-def _surface_alpha(shape: tuple[int, int]) -> np.ndarray:
+def _surface_alpha(shape: tuple[int, int], variant: str = "left") -> np.ndarray:
     ph, pw = shape
-    t = template()
+    if variant == "right":
+        from .core import right_template
+
+        t = right_template()
+    else:
+        t = template()
     th, tw = t.shape
     ah, aw = min(th, ph), min(tw, pw)
     alpha = np.zeros((ph, pw), np.float32)
@@ -413,7 +418,7 @@ def _diffuse_fill(img: np.ndarray, mask: np.ndarray, scale: int = 2, iterations:
     return out
 
 
-def smooth_surface_correction(inverse: np.ndarray, restored: np.ndarray) -> np.ndarray:
+def smooth_surface_correction(inverse: np.ndarray, restored: np.ndarray, variant: str = "left") -> np.ndarray:
     """Remove watermark-shaped low-frequency residue only from provably smooth areas.
 
     Flat saturated colors are the hardest case for a compact neural corrector:
@@ -432,7 +437,7 @@ def smooth_surface_correction(inverse: np.ndarray, restored: np.ndarray) -> np.n
     out = restored.astype(np.float32).copy()
     probe = inverse[h - ph : h, :pw]
     patch = out[h - ph : h, :pw]
-    alpha = _surface_alpha((ph, pw))
+    alpha = _surface_alpha((ph, pw), variant)
     outside = alpha < 0.01
     if int(np.count_nonzero(outside)) < 100:
         return restored
@@ -694,11 +699,16 @@ _FEATURE_ARRAYS = {}
 _ONNX_MODELS = {}
 
 
-def _feature_arrays(tile_h: int = TILE_H, tile_w: int = TILE_W):
-    key = (int(tile_h), int(tile_w))
+def _feature_arrays(tile_h: int = TILE_H, tile_w: int = TILE_W, variant: str = "left"):
+    key = (int(tile_h), int(tile_w), variant)
     if key in _FEATURE_ARRAYS:
         return _FEATURE_ARRAYS[key]
-    t = template()
+    if variant == "right":
+        from .core import right_template
+
+        t = right_template()
+    else:
+        t = template()
     th, tw = t.shape
     feat = np.zeros((5, 112, 256), np.float32)
     feat[0, -th:, :tw] = t.alpha
@@ -724,11 +734,11 @@ def _feature_arrays(tile_h: int = TILE_H, tile_w: int = TILE_W):
     return feat, gate
 
 
-def _feature_tensors(torch, tile_h: int = TILE_H, tile_w: int = TILE_W):
-    key = (int(tile_h), int(tile_w))
+def _feature_tensors(torch, tile_h: int = TILE_H, tile_w: int = TILE_W, variant: str = "left"):
+    key = (int(tile_h), int(tile_w), variant)
     if key in _FEATURES:
         return _FEATURES[key], _GATES[key]
-    feat, gate = _feature_arrays(tile_h, tile_w)
+    feat, gate = _feature_arrays(tile_h, tile_w, variant)
     feat_t = torch.from_numpy(feat[None]).float()
     gate_t = torch.from_numpy(gate[None, None]).float()
     _FEATURES[key] = feat_t
@@ -762,10 +772,10 @@ def load_student_model(path: str | Path | None = None):
     return model
 
 
-def _prepare_input(observed: np.ndarray, recovered: np.ndarray, cfg: dict):
+def _prepare_input(observed: np.ndarray, recovered: np.ndarray, cfg: dict, variant: str = "left"):
     tile_cfg = cfg.get("tile", [TILE_H, TILE_W])
     tile_h, tile_w = int(tile_cfg[0]), int(tile_cfg[1])
-    feat, _gate = _feature_arrays(tile_h, tile_w)
+    feat, _gate = _feature_arrays(tile_h, tile_w, variant)
     h, _w = recovered.shape[:2]
     crop_h = min(int(tile_h), h)
     crop_w = min(int(tile_w), int(recovered.shape[1]))
@@ -858,7 +868,7 @@ def _attenuate_lossless(recovered: np.ndarray, corrected: np.ndarray, noise_rati
     return recovered.astype(np.float32) * (1.0 - w) + corrected.astype(np.float32) * w
 
 
-def correct_with_student(observed: np.ndarray, recovered: np.ndarray, model_path: str | Path | None = None) -> np.ndarray:
+def correct_with_student(observed: np.ndarray, recovered: np.ndarray, model_path: str | Path | None = None, variant: str = "left") -> np.ndarray:
     """Restore the bottom-left tile with the compact end-to-end network."""
     skip_ratio = float(os.environ.get("JM_STUDENT_SKIP_RATIO", "0"))
     probe = recovered[-min(112, recovered.shape[0]) :, : min(256, recovered.shape[1])]
@@ -868,22 +878,22 @@ def correct_with_student(observed: np.ndarray, recovered: np.ndarray, model_path
     resolved_path = Path(model_path) if model_path is not None else student_model_path()
     if resolved_path.suffix.lower() == ".onnx":
         session, cfg = load_onnx_student_model(resolved_path)
-        inp, meta = _prepare_input(observed, recovered, cfg)
+        inp, meta = _prepare_input(observed, recovered, cfg, variant)
         pred = session.run([session.get_outputs()[0].name], {session.get_inputs()[0].name: inp})[0]
-        corrected = smooth_surface_correction(recovered, _insert_prediction(recovered, pred, meta))
+        corrected = smooth_surface_correction(recovered, _insert_prediction(recovered, pred, meta), variant)
         return _attenuate_lossless(recovered, corrected, noise_ratio)
 
     torch, _, _ = _torch()
     model = load_student_model(model_path)
     cfg = getattr(model, "_jm_config", {})
-    inp, meta = _prepare_input(observed, recovered, cfg)
+    inp, meta = _prepare_input(observed, recovered, cfg, variant)
     input_t = torch.from_numpy(inp).float()
     x = input_t[:, 3:6]
     feat = input_t[:, 6:11]
     structural_channels = int(cfg.get("in_channels", 20)) - (18 if bool(cfg.get("surface_input", False)) else 15)
     structural = input_t[:, 11 : 11 + structural_channels]
     tile_cfg = cfg.get("tile", [TILE_H, TILE_W])
-    _feat, gate = _feature_tensors(torch, int(tile_cfg[0]), int(tile_cfg[1]))
+    _feat, gate = _feature_tensors(torch, int(tile_cfg[0]), int(tile_cfg[1]), variant)
     with torch.no_grad():
         raw = model(input_t)
         if cfg.get("head", "residual") in {"attenuate", "hybridatt"}:
@@ -905,5 +915,5 @@ def correct_with_student(observed: np.ndarray, recovered: np.ndarray, model_path
             residual = raw
         residual = residual * float(cfg.get("residual_scale", 1.0))
         pred = torch.clamp(x + residual * gate, 0, 1)
-    corrected = smooth_surface_correction(recovered, _insert_prediction(recovered, pred.numpy(), meta))
+    corrected = smooth_surface_correction(recovered, _insert_prediction(recovered, pred.numpy(), meta), variant)
     return _attenuate_lossless(recovered, corrected, noise_ratio)

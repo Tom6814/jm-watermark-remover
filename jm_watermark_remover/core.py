@@ -1305,19 +1305,26 @@ def process_image(
 
             rdx = getattr(detection, "dx", 0)
             rscale = getattr(detection, "scale", 1.0)
-            recovered = inverse_alpha_right(arr, rdx, rscale)
-            work = np.roll(recovered, 246, axis=1)
-            observed_work = np.roll(arr.astype(np.float32), 246, axis=1)
-            restored = correct_with_student(observed_work, np.roll(recovered, 246, axis=1), student_model, variant="right")
-            final = work.copy()
             hh, ww = arr.shape[:2]
             copy_h = min(128, hh)
             copy_w = min(320, ww)
+            # process only the corner crop instead of rolling full-image float32
+            # copies (each roll cost ~75MB peak on large pages).  inversion is
+            # pointwise inside the template window, so cropping is exact.
+            crop_h = min(256, hh)
+            crop_w = min(512, ww)
+            obs_crop = arr[hh - crop_h :, ww - crop_w :].astype(np.float32)
+            rec_crop = inverse_alpha_right(arr[hh - crop_h :, ww - crop_w :], rdx, rscale)
+            # flip horizontally so the flush-right watermark sits bottom-left,
+            # matching the correction network's expected input layout
+            obs_flip = np.ascontiguousarray(obs_crop[:, ::-1])
+            rec_flip = np.ascontiguousarray(rec_crop[:, ::-1])
+            restored = correct_with_student(obs_flip, rec_flip, student_model, variant="right")
+            final = rec_flip.copy()
             final[-copy_h:, :copy_w] = restored[-copy_h:, :copy_w]
-            unrolled = np.roll(final, -246, axis=1)
-            cleaned = np.roll(work, -246, axis=1)
-            cleaned[-copy_h:, ww - copy_w:] = unrolled[-copy_h:, ww - copy_w:]
-            cleaned = np.rint(cleaned).clip(0, 255).astype(np.uint8)
+            cleaned = arr.copy()
+            paste = np.rint(final[:, ::-1]).clip(0, 255).astype(np.uint8)
+            cleaned[hh - crop_h :, ww - crop_w :] = paste
         else:
             work = _shift_right_watermark(arr, getattr(detection, "shift", _RIGHT_SHIFT)) if right else arr
             cleaned = remove_watermark(

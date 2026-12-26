@@ -1,0 +1,21 @@
+[package]
+name = "jmwr"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ndarray = { version = "0.16", features = ["rayon"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+rustfft = "6"
+# ort removed; using tract
+npyz = "0.8"
+anyhow = "1"
+byteorder = "1"
+tract-onnx = "0.21"
+rayon = "1"
+
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

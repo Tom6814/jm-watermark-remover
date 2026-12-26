@@ -74,7 +74,9 @@ def template() -> Template:
 
 
 def as_rgb_array(image: Image.Image) -> np.ndarray:
-    return np.asarray(image.convert("RGB"), dtype=np.uint8)
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    return np.asarray(image, dtype=np.uint8)
 
 
 def watermark_roi(arr: np.ndarray) -> np.ndarray:
@@ -1191,14 +1193,26 @@ def remove_watermark(
     if denoise == "student":
         from .student import correct_with_student
 
-        restored = recovered.astype(np.float32)
+        # inversion is pointwise inside the template ROI and the correction
+        # network only reads the bottom-left corner context, so a corner crop
+        # is mathematically identical to processing full-image float32 copies
+        crop_h = min(256, h)
+        crop_w = min(512, w)
+        # the model input encodes a JPEG block-grid phase derived from the image
+        # height modulo 16; keep the crop bottom aligned to that grid
+        crop_h += (h - crop_h) % 16
+        obs_crop = arr[h - crop_h :, :crop_w].astype(np.float32)
+        rec_crop, _ = inverse_alpha_adaptive(arr[h - crop_h :, :crop_w])
+        restored = rec_crop.astype(np.float32)
         for _ in range(max(1, int(student_passes))):
-            restored = correct_with_student(arr, restored, student_model)
-        final = arr.astype(np.float32).copy()
+            restored = correct_with_student(obs_crop, restored, student_model)
+        final = arr.copy()
         copy_h = min(128, h)
         copy_w = min(320, w)
-        final[-copy_h:, :copy_w] = restored[-copy_h:, :copy_w]
-        return np.rint(final).clip(0, 255).astype(np.uint8)
+        paste = rec_crop.astype(np.float32)
+        paste[-copy_h:, :copy_w] = restored[-copy_h:, :copy_w]
+        final[h - crop_h :, :crop_w] = np.rint(paste).clip(0, 255).astype(np.uint8)
+        return final
     if jpeg_qtable is not None:
         recovered = project_jpeg_luma(recovered, jpeg_qtable)
 
@@ -1313,6 +1327,7 @@ def process_image(
             # pointwise inside the template window, so cropping is exact.
             crop_h = min(256, hh)
             crop_w = min(512, ww)
+            crop_h += (hh - crop_h) % 16
             obs_crop = arr[hh - crop_h :, ww - crop_w :].astype(np.float32)
             rec_crop = inverse_alpha_right(arr[hh - crop_h :, ww - crop_w :], rdx, rscale)
             # flip horizontally so the flush-right watermark sits bottom-left,
